@@ -1,0 +1,17 @@
+{
+  "name": "Lumo 手环联动",
+  "icon": "icon.png",
+  "version": "1.2.0",
+  "description": "Lumo 专属：把手环答案通知发到手表，并经 AstroBox 互联转发手环专注模式的暂停/继续指令。",
+  "author": "PocketAgent",
+  "website": "https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Template-Rust",
+  "entry": "lumo_astrobox_bridge.wasm",
+  "wasi_version": 3,
+  "api_level": 4,
+  "permissions": [
+    "device",
+    "notification",
+    "http-server",
+    "interconnect"
+  ]
+}

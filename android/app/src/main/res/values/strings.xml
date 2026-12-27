@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">Lumo · 屏幕操作</string>
+    <string name="accessibility_service_summary">仅在你在对话里批准工具调用后，读取当前屏幕的文字/控件并执行点击、滑动、输入和系统按键</string>
+    <string name="accessibility_service_description">开启后，「Lumo」在你批准每一步操作后，可以读取当前屏幕上的文字和控件（无障碍节点树），并代替你执行点击、滑动、输入文字、返回/回桌面/打开应用等操作。屏幕内容只在当前对话中发送给你配置的模型渠道用于决策，不会上传到其他服务器；不开启时其他功能不受影响。</string>
+</resources>
