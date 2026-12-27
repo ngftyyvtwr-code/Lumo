@@ -4,15 +4,41 @@ import 'package:flutter/services.dart';
 
 /// 无障碍服务状态
 class PhoneControlStatus {
-  /// 系统设置里是否已勾选本 App 的无障碍服务
+  /// 系统设置里是否已勾选本 App 的无障碍服务（以系统设置为唯一事实来源）
   final bool enabled;
 
   /// 无障碍服务当前是否已连接（真正可以执行动作）
   final bool running;
 
-  const PhoneControlStatus({required this.enabled, required this.running});
+  /// 服务连接/断开序号，用于丢弃乱序的旧状态回包
+  final int seq;
+
+  /// 最近一次状态变化的时间戳（毫秒）
+  final int changedAt;
+
+  const PhoneControlStatus({
+    required this.enabled,
+    required this.running,
+    this.seq = 0,
+    this.changedAt = 0,
+  });
 
   bool get ready => enabled && running;
+
+  /// 系统开关已打开，但系统还没把无障碍服务绑定上来（切换瞬间/被系统回收后等待重绑）
+  bool get waitingBind => enabled && !running;
+
+  factory PhoneControlStatus.fromMap(Map? res) {
+    if (res == null) return unsupported;
+    return PhoneControlStatus(
+      enabled: res['enabled'] == true,
+      running: res['running'] == true,
+      seq: (res['seq'] is num) ? (res['seq'] as num).toInt() : 0,
+      changedAt: ((res['changedAt'] ?? res['connectedAt']) is num)
+          ? ((res['changedAt'] ?? res['connectedAt']) as num).toInt()
+          : 0,
+    );
+  }
 
   /// 仅 Android 支持
   static const unsupported = PhoneControlStatus(enabled: false, running: false);
@@ -41,6 +67,12 @@ class SystemPermStatus {
   /// 是否已加入电池优化白名单（允许后台运行）
   final bool battery;
 
+  /// 是否已授予「所有文件访问权限」（MANAGE_EXTERNAL_STORAGE，AI 可读写手机存储）
+  final bool allFiles;
+
+  /// 是否已授予麦克风权限（语音输入）
+  final bool microphone;
+
   /// 当前 APK versionCode（用于识别新装版本首次启动）
   final int versionCode;
 
@@ -52,6 +84,8 @@ class SystemPermStatus {
     required this.notifications,
     this.overlay = true,
     this.battery = true,
+    this.allFiles = false,
+    this.microphone = false,
     this.versionCode = 0,
   });
 
@@ -68,6 +102,8 @@ class SystemPermStatus {
       notifications: res['notifications'] == true,
       overlay: res.containsKey('overlay') ? res['overlay'] == true : true,
       battery: res.containsKey('battery') ? res['battery'] == true : true,
+      allFiles: res['allFiles'] == true,
+      microphone: res['microphone'] == true,
       versionCode: (res['versionCode'] as num?)?.toInt() ?? 0,
     );
   }
@@ -88,6 +124,16 @@ class PhoneControl {
   static const MethodChannel _ch = MethodChannel('pocket_agent/accessibility');
 
   /// 启动时检查系统权限：无障碍、悬浮窗、相册、通知、电池优化白名单
+  static final Future<String> versionName = _readVersion();
+
+  static Future<String> _readVersion() async {
+    try {
+      return await _ch.invokeMethod<String>('appVersionName') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static Future<SystemPermStatus> permissionStatus() async {
     try {
       final res = await _ch.invokeMethod<Map>('permissionStatus');
@@ -127,6 +173,14 @@ class PhoneControl {
   static Future<SystemPermStatus> openAppDetailsSettings() =>
       _statusMethod('openAppDetailsSettings');
 
+  /// 跳「所有文件访问权限」系统页，授权或返回后自动回传最新权限状态
+  static Future<SystemPermStatus> requestAllFilesAccessAwait() =>
+      _statusMethod('requestAllFilesAccessAwait');
+
+  /// 申请麦克风运行时权限（语音输入），返回最新权限状态
+  static Future<SystemPermStatus> requestMicPermission() =>
+      _statusMethod('requestMicPermission');
+
   /// 应用预解析（不启动应用）：精确匹配包名与 label，歧义时返回 ambiguous 候选
   static Future<Map<String, dynamic>> resolveApp(String app,
       {bool allowSelf = false}) async {
@@ -154,6 +208,45 @@ class PhoneControl {
     } catch (_) {}
     return const {'ok': false};
   }
+
+  /// 启动请求只发一次。只信当前活动窗口，不用最近打开记录推断。
+  static Future<Map<String, dynamic>> openVerified(String app,
+      {bool Function()? stopped, int attempts = 12}) async {
+    final raw = await call('openApp', {'app': app});
+    final Map<String, dynamic> result;
+    try {
+      result = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return {'ok': false, 'error': raw};
+    }
+    if (result['ok'] != true) return result;
+    final target = result['package'];
+    var current = '';
+    var hits = 0;
+    for (var i = 0; i < attempts; i++) {
+      if (stopped?.call() == true) break;
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (stopped?.call() == true) break;
+      final info = await foregroundAppInfo().timeout(
+          const Duration(milliseconds: 350), onTimeout: () => {});
+      current = (info['current'] ?? '').toString();
+      hits = current.isNotEmpty && current == target ? hits + 1 : 0;
+      if (hits >= 2) {
+        return {...result, 'verified': true, 'current': current};
+      }
+    }
+    return {...result, 'ok': false, 'verified': false, 'current': current,
+      'dispatched': true, 'error': '已请求启动，但未确认目标应用在前台。请先检查当前页面和弹窗，不要重复启动。'};
+  }
+
+  /// 本机 OCR（ML Kit 中文 + 拉丁，离线可用）：识别截图/附图里的文字，
+  /// 返回 JSON `{ok, text, lines:[{t,x,y}], chars}`，不依赖无障碍服务。
+  /// 用于给不支持图片输入的纯文本模型（如 deepseek-flash）提供「截图文字回执」。
+  static Future<String> ocrImage(String path) => call('ocr', {'path': path}).timeout(
+        const Duration(seconds: 12),
+        onTimeout: () =>
+            jsonEncode({'ok': false, 'error': '本机文字识别超时（12秒无回调）'}),
+      );
 
   /// 弹出系统的相册读取授权框，返回是否已授权
   static Future<bool> requestPhotos() async {
@@ -201,13 +294,23 @@ class PhoneControl {
   static Future<PhoneControlStatus> status() async {
     try {
       final res = await _ch.invokeMethod<Map>('status');
-      return PhoneControlStatus(
-        enabled: res?['enabled'] == true,
-        running: res?['running'] == true,
-      );
+      return PhoneControlStatus.fromMap(res);
     } catch (_) {
       return PhoneControlStatus.unsupported;
     }
+  }
+
+  static final List<void Function(PhoneControlStatus)> _accessibilityListeners =
+      <void Function(PhoneControlStatus)>[];
+
+  /// 监听系统无障碍开关/服务绑定的实时变化（原生 onServiceConnected / onUnbind 主动推送）。
+  static void addAccessibilityListener(void Function(PhoneControlStatus) cb) {
+    _ensureControlDispatcher();
+    if (!_accessibilityListeners.contains(cb)) _accessibilityListeners.add(cb);
+  }
+
+  static void removeAccessibilityListener(void Function(PhoneControlStatus) cb) {
+    _accessibilityListeners.remove(cb);
   }
 
   /// 打开系统无障碍设置页
@@ -341,9 +444,10 @@ class PhoneControl {
     } catch (_) {}
   }
 
-  static Future<bool> showTaskOverlay(String text, {bool paused = false}) async {
+  static Future<bool> showTaskOverlay(String text, {bool paused = false, String token = ''}) async {
     try {
       final r = await _ch.invokeMethod<bool>('showTaskOverlay', {
+        'token': token,
         'text': text,
         'paused': paused,
       });
@@ -376,7 +480,7 @@ class PhoneControl {
     } catch (_) {}
   }
 
-  /// 展示灵动岛结果卡片（支持复制结果、打开对话、自动消退）
+  /// 向系统提交结果通知
   static Future<void> showIslandResult({
     required String text,
     String phase = 'done',
@@ -411,7 +515,7 @@ class PhoneControl {
     }
   }
 
-  /// 开关「原生系统超级岛优先」（关闭时强制用本地纯黑胶囊悬浮岛）
+  /// 开关小米系统超级岛
   static Future<void> setNativeIslandEnabled(bool enabled) async {
     try {
       await _ch.invokeMethod('setNativeIslandEnabled', {'enabled': enabled});
@@ -435,49 +539,6 @@ class PhoneControl {
       return r ?? false;
     } catch (_) {
       return false;
-    }
-  }
-
-  /// 开关 Shizuku 国行 XMSF 绕过
-  static Future<void> setShizukuBypassEnabled(bool enabled) async {
-    try {
-      await _ch.invokeMethod('setShizukuBypassEnabled', {'enabled': enabled});
-    } catch (_) {}
-  }
-
-  /// 从内置 assets 安装 Shizuku 官方 APK
-  static Future<String> installBundledShizuku() async {
-    try {
-      return await _ch.invokeMethod<String>('installBundledShizuku') ?? 'failed';
-    } catch (e) {
-      return 'failed:$e';
-    }
-  }
-
-  static Future<bool> openShizukuApp() async {
-    try {
-      return await _ch.invokeMethod<bool>('openShizukuApp') ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<bool> requestShizukuPermission() async {
-    try {
-      return await _ch
-              .invokeMethod<bool>('requestShizukuPermission')
-              .timeout(const Duration(seconds: 32)) ??
-          false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<bool> openShizukuFocusSettings() async {
-    try {
-      return await _ch.invokeMethod<bool>('openShizukuFocusSettings') ?? false;
-    } catch (_) {
-      return openAppNotificationSettings();
     }
   }
 
@@ -529,6 +590,16 @@ class PhoneControl {
         for (final cb in List<void Function(Map<String, dynamic>)>.from(
             _controlListeners)) {
           cb(m);
+        }
+      } else if (call.method == 'onAccessibilityState' &&
+          call.arguments is Map) {
+        final s = PhoneControlStatus.fromMap(
+            Map<String, dynamic>.from(call.arguments as Map));
+        for (final cb in List<void Function(PhoneControlStatus)>.from(
+            _accessibilityListeners)) {
+          try {
+            cb(s);
+          } catch (_) {}
         }
       }
       return null;

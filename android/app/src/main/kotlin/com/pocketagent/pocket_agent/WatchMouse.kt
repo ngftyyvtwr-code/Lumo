@@ -23,7 +23,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URLDecoder
+import java.security.SecureRandom
+import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 /**
@@ -34,7 +35,7 @@ import kotlin.concurrent.thread
  *   GET  /        手表浏览器打开的触控板网页（滑动=移动光标，轻点=左键，长按=长按）
  *   GET  /status  当前状态（端口、光标坐标、本机 IP、灵敏度…）
  *   POST /cmd     JSON 指令：{op: move|click|longpress|dblclick|scroll|back|home|recents|show|hide, dx, dy}
- *   GET  /cmd?op=click&dx=10   也支持，方便 adb / 浏览器地址栏直接调
+ *   浏览器先输入手机端显示的本次配对码。停止或重连后旧码失效。
  *
  * 点击/滑动通过无障碍 dispatchGesture 在光标位置下发，所以能操作任意 App。
  */
@@ -60,29 +61,110 @@ object WatchMouse {
 
     private var sizeDp = 36f
     private var speed = 1.5f
-    private var lastError = ""
+    @Volatile private var lastError = ""
+    @Volatile private var browserCode = ""
+    private val clients = Semaphore(6)
+    private val random = SecureRandom()
+    private val dismissCursor = Runnable { hideCursorOnMain() }
+    private fun refreshCursorTimeout() {
+        main.removeCallbacks(dismissCursor)
+        if (visible) main.postDelayed(dismissCursor, 15_000L)
+    }
+
+    /** 指令默认有效期：超过这个时长的触控/控制指令视为过期，直接拦截。 */
+    private const val DEFAULT_TTL_MS = 1500L
+    private const val MAIN_EXEC_TIMEOUT_MS = 600L
+
+    /** 按客户端会话(sid)隔离的指令序号，重复/乱序的旧指令会被拦截（防重复执行与回放）。 */
+    private val lastSeqBySession =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+
+    /** 触控代次：每次「取消触控」都会 +1，已排队但还没执行的旧触控动作随即作废。 */
+    private val touchEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingTouch = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
+    @Volatile private var cancelledTouches = 0L
+
+    private fun cancelPendingTouches(): Int {
+        touchEpoch.incrementAndGet()
+        var n = 0
+        for (r in pendingTouch) {
+            main.removeCallbacks(r)
+            pendingTouch.remove(r)
+            n++
+        }
+        cancelledTouches += n
+        return n
+    }
+
+    /** 可被「取消触控」撤销的延迟动作（例如双击的第二下）。 */
+    private fun scheduleTouch(delayMs: Long, action: () -> Unit) {
+        val epoch = touchEpoch.get()
+        lateinit var r: Runnable
+        r = Runnable {
+            pendingTouch.remove(r)
+            if (touchEpoch.get() != epoch) return@Runnable
+            action()
+        }
+        pendingTouch.add(r)
+        main.postDelayed(r, delayMs)
+    }
+
+    /**
+     * 把动作投递到主线程并等待它真正执行。
+     * 超时返回 false，且超时后迟到的动作不会再执行（不会出现「回执已超时/已取消，动作却晚到落地」）。
+     */
+    private fun runOnMain(timeoutMs: Long, block: () -> Unit): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return true
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+        main.post {
+            try {
+                if (!abandoned.get()) block()
+            } finally {
+                latch.countDown()
+            }
+        }
+        val done = try {
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!done) abandoned.set(true)
+        return done
+    }
+
+    private fun resetCommandState() {
+        lastSeqBySession.clear()
+        cancelPendingTouches()
+    }
 
     // ---------- 对外（MethodChannel / HTTP）入口 ----------
 
-    /** 启动：开 HTTP 服务并显示光标。返回 status JSON 字符串。 */
+    /** 启动时不创建光标。只有用户操作或明确请求显示时才添加窗口。 */
     fun start(ctx: Context): String {
         appCtx = ctx.applicationContext
         val svc = PocketAccessibilityService.instance
         if (svc == null) {
             return JSONObject().put("ok", false).put("running", false)
-                .put("error", "无障碍服务未连接：请到 系统设置 → 无障碍 开启「随身智能体」").toString()
+                .put("error", "无障碍服务未连接：请到 系统设置 → 无障碍 开启「Lumo · 屏幕操作」").toString()
         }
+        if (svcRef !== svc && running) stopInternal()
         svcRef = svc
         loadPrefs(ctx)
-        setWant(ctx, true)
         if (!running) {
             try {
                 val ss = ServerSocket()
                 ss.reuseAddress = true
-                ss.bind(InetSocketAddress(PORT))
                 server = ss
+                ss.bind(InetSocketAddress(PORT))
+                browserCode = (100000 + random.nextInt(900000)).toString()
                 running = true
+                setWant(ctx, true)
                 lastError = ""
+                resetCommandState()
                 thread(name = "watch-mouse-http", isDaemon = true) { acceptLoop(ss) }
             } catch (e: Exception) {
                 running = false
@@ -92,16 +174,7 @@ object WatchMouse {
                     .put("error", "端口 $PORT 监听失败：${e.message}").toString()
             }
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            showCursorOnMain(svc)
-        } else {
-            val latch = java.util.concurrent.CountDownLatch(1)
-            main.post {
-                showCursorOnMain(svc)
-                latch.countDown()
-            }
-            try { latch.await(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
-        }
+        WatchFocusBridge.start(ctx)
         // 同时启动小米手环互联桥（小米手环 9 Pro 快应用通过 interconnect 发指令）
         try { WatchBandBridge.start(ctx) } catch (_: Throwable) {}
         return status()
@@ -111,11 +184,16 @@ object WatchMouse {
     fun stop() {
         stopInternal()
         appCtx?.let { setWant(it, false) }
-        try { WatchBandBridge.stop() } catch (_: Throwable) {}
     }
 
     private fun stopInternal() {
         running = false
+        browserCode = ""
+        svcRef = null
+        resetCommandState()
+        // 不在这里停 WatchBandBridge：手环快应用连的是 Lumo 的互联监听，即使「手表鼠标」开关没开，
+        // 也要能收到手环消息并回一句明确提示（「请先在手机打开手表鼠标」），而不是让手环一直干等。
+        WatchFocusBridge.allowMouse(false)
         try { server?.close() } catch (_: Exception) {}
         server = null
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -128,24 +206,27 @@ object WatchMouse {
     /** 无障碍服务断开/重建时调用：清场但不改「自动恢复」标记。 */
     fun shutdown() {
         stopInternal()
-        svcRef = null
     }
 
     /**
      * 无障碍服务（重新）连接时调用：如果之前用户开着「手表鼠标」，
-     * 系统重建无障碍绑定（荣耀会周期性重绑 / 应用被拉起）后自动恢复服务与光标。
+     * 恢复服务，不主动显示光标。Activity 回到前台也不会重置当前的显示状态。
      */
     fun onServiceReady(ctx: Context) {
         appCtx = ctx.applicationContext
         loadPrefs(ctx)
-        if (wantRunning(ctx) && PocketAccessibilityService.instance != null) {
-            if (!running) {
-                start(ctx)
-            } else {
-                showCursorOnMain(PocketAccessibilityService.instance!!)
-                try { WatchBandBridge.start(ctx) } catch (_: Throwable) {}
-            }
+        val svc = PocketAccessibilityService.instance ?: return
+        if (wantRunning(ctx) && (!running || svcRef !== svc)) {
+            start(ctx)
         }
+    }
+
+    fun isRunning() = running
+
+    fun setVisible(show: Boolean): String {
+        val svc = svcRef
+        if (show && running && svc != null) showCursorOnMain(svc) else hideCursorOnMain()
+        return status()
     }
 
     private fun setWant(ctx: Context, v: Boolean) {
@@ -161,13 +242,14 @@ object WatchMouse {
                 .getBoolean("want_running", false)
         } catch (_: Exception) { false }
 
-    fun status(): String {
+    fun status(localUi: Boolean = true): String {
         val out = JSONObject()
         out.put("ok", true)
         out.put("running", running)
         out.put("accessibility", PocketAccessibilityService.instance != null)
         out.put("port", PORT)
         out.put("visible", visible)
+        if (localUi && running) out.put("browserCode", browserCode)
         out.put("x", round1(cx))
         out.put("y", round1(cy))
         out.put("size_dp", round1(sizeDp))
@@ -176,8 +258,10 @@ object WatchMouse {
         val arr = JSONArray()
         for (ip in hostIps()) arr.put(ip)
         out.put("ips", arr)
+        if (running) { try { WatchFocusBridge.refresh() } catch (_: Throwable) {} }
         try {
             out.put("band", WatchBandBridge.statusJson())
+            out.put("astro", WatchFocusBridge.diagnostics())
         } catch (_: Throwable) {}
         return out.toString()
     }
@@ -220,31 +304,40 @@ object WatchMouse {
     // ---------- HTTP 服务 ----------
 
     private fun acceptLoop(ss: ServerSocket) {
-        while (running) {
+        while (running && server === ss && !ss.isClosed) {
             try {
                 val s = ss.accept()
-                thread(isDaemon = true) { handleClient(s) }
+                if (!clients.tryAcquire()) { s.close(); continue }
+                thread(isDaemon = true, name = "watch-http-client") {
+                    try { handleClient(s, ss) } finally { clients.release() }
+                }
             } catch (_: Exception) {
-                if (!running) break
+                if (!running || server !== ss || ss.isClosed) break
                 try { Thread.sleep(60) } catch (_: InterruptedException) { break }
             }
         }
     }
 
-    private fun handleClient(sock: Socket) {
+    private fun handleClient(sock: Socket, listener: ServerSocket) {
         try {
             sock.soTimeout = 5000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            // Content-Length is measured in bytes, even when the payload contains Chinese.
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
             val reqLine = reader.readLine() ?: return
             val parts = reqLine.split(" ")
             val fullPath = parts.getOrElse(1) { "/" }
             var contentLength = 0
+            var code = ""
+            var headerBytes = reqLine.length
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                headerBytes += line.length
+                if (headerBytes > 16384) return
                 val idx = line.indexOf(':')
                 if (idx > 0) {
                     val k = line.substring(0, idx).trim().lowercase()
+                    if (k == "x-lumo-code") code = line.substring(idx + 1).trim()
                     if (k == "content-length") {
                         contentLength = line.substring(idx + 1).trim().toIntOrNull() ?: 0
                     }
@@ -260,10 +353,11 @@ object WatchMouse {
                     if (n <= 0) break
                     read += n
                 }
-                body = String(buf, 0, read)
+                body = String(String(buf, 0, read).toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
             }
             val path = fullPath.substringBefore('?')
-            val query = fullPath.substringAfter('?', "")
+            if (server !== listener || !running) return
+            val allowed = code.isNotEmpty() && code == browserCode
             val status: String
             val ctype: String
             val resp: String
@@ -272,7 +366,12 @@ object WatchMouse {
                     status = "200 OK"; ctype = "text/html; charset=utf-8"; resp = HTML
                 }
                 "/status" -> {
-                    status = "200 OK"; ctype = "application/json; charset=utf-8"; resp = status()
+                    ctype = "application/json; charset=utf-8"
+                    if (allowed || sock.inetAddress.isLoopbackAddress) {
+                        status = "200 OK"; resp = status(false)
+                    } else {
+                        status = "403 Forbidden"; resp = """{"ok":false,"error":"请先配对"}"""
+                    }
                 }
                 "/cmd" -> {
                     val args = JSONObject()
@@ -286,20 +385,15 @@ object WatchMouse {
                             }
                         } catch (_: Exception) {}
                     }
-                    for (kv in query.split('&')) {
-                        if (kv.isEmpty()) continue
-                        val i = kv.indexOf('=')
-                        if (i <= 0) continue
-                        val k = URLDecoder.decode(kv.substring(0, i), "UTF-8")
-                        val v = URLDecoder.decode(kv.substring(i + 1), "UTF-8")
-                        args.put(k, v)
-                    }
                     val op = args.optString("op", args.optString("cmd", ""))
-                    status = "200 OK"; ctype = "application/json; charset=utf-8"
-                    resp = if (op.isEmpty()) {
-                        JSONObject().put("ok", false).put("error", "缺少 op").toString()
+                    ctype = "application/json; charset=utf-8"
+                    if (!allowed || parts.first() != "POST") {
+                        if (code.isNotEmpty()) Thread.sleep(450)
+                        status = "403 Forbidden"
+                        resp = """{"ok":false,"pair":true,"error":"请输入本次配对码"}"""
                     } else {
-                        handleOp(op, args)
+                        status = "200 OK"
+                        resp = executeCommand(op, args)
                     }
                 }
                 "/favicon.ico" -> { status = "204 No Content"; ctype = "text/plain"; resp = "" }
@@ -327,58 +421,135 @@ object WatchMouse {
     private fun handleOp(op: String, args: JSONObject): String {
         val o = op.trim().lowercase()
         val svc = svcRef
-        if (o != "ping" && o != "status" && svc == null) {
-            return JSONObject().put("ok", false).put("error", "无障碍服务未连接").toString()
+        val id: Any? = if (args.has("id")) args.opt("id") else null
+        fun reply(ok: Boolean, extra: JSONObject.() -> Unit = {}): String {
+            val j = JSONObject().put("ok", ok).put("op", o)
+            if (id != null) j.put("id", id)
+            j.extra()
+            return j.toString()
         }
-        when (o) {
-            "ping" -> return JSONObject().put("ok", true).put("pong", true).toString()
-            "status" -> return status()
+        fun reject(expired: Boolean, message: String): String = reply(false) {
+            if (expired) put("expired", true)
+            put("error", message)
+        }
+        if (o == "ping") return reply(true) { put("pong", true) }
+        if (o == "status") return status(false)
+        if (!running || svc == null) return reject(false, "手机端「手表鼠标」未开启：请在 Lumo → 设置 → 手表鼠标 打开开关")
+
+        // 1) 过期指令拦截：在插件队列里停留过久、或客户端时间戳超过有效期的一律不执行
+        val ttl = args.optLong("ttl_ms", 0L).let { if (it in 100L..30_000L) it else DEFAULT_TTL_MS }
+        val queueAge = args.optLong("age_ms", 0L)
+        if (queueAge > ttl) return reject(true, "指令已过期（排队 ${queueAge}ms）")
+        val ts = args.optLong("ts", 0L)
+        if (ts > 0L) {
+            val age = System.currentTimeMillis() - ts
+            if (age > ttl) return reject(true, "指令已过期（${age}ms）")
+            if (age < -30_000L) return reject(true, "指令时间戳异常")
+        }
+        // 2) 序号去重：同一客户端会话(sid)只接受严格递增的序号，重复/乱序回放的旧指令直接拦截
+        val seq = args.optLong("seq", -1L)
+        if (seq >= 0L) {
+            val sid = args.optString("sid", "default").take(48)
+            if (lastSeqBySession.size > 24 && !lastSeqBySession.containsKey(sid)) {
+                lastSeqBySession.clear() // 防止长期运行时无限累积旧会话
+            }
+            val holder = lastSeqBySession.computeIfAbsent(sid) {
+                java.util.concurrent.atomic.AtomicLong(-1L)
+            }
+            while (true) {
+                val prev = holder.get()
+                if (seq <= prev) return reject(true, "重复或过期指令（seq=$seq）")
+                if (holder.compareAndSet(prev, seq)) break
+            }
+        }
+
+        val current = svc!!
+        val epoch = touchEpoch.get()
+        fun runTouch(timeoutMs: Long, gesture: (AccessibilityService) -> Boolean, failMsg: String): String {
+            var ok = false
+            var skipped = false
+            val ran = runOnMain(timeoutMs) {
+                if (!running || svcRef !== current || touchEpoch.get() != epoch) {
+                    skipped = true
+                } else {
+                    ok = gesture(current)
+                }
+            }
+            if (!ran) return reply(false) { put("timeout", true); put("error", "执行超时，系统未响应，请重试") }
+            if (skipped) return reject(true, "指令已取消")
+            if (!ok) return reply(false) { put("error", lastError.ifBlank { failMsg }) }
+            return reply(true) {}
+        }
+
+        return when (o) {
             "move" -> {
                 val dx = args.optDouble("dx", 0.0).toFloat()
                 val dy = args.optDouble("dy", 0.0).toFloat()
-                val s = svc!!
-                if (Looper.myLooper() == Looper.getMainLooper()) {
-                    doMove(s, dx, dy)
-                } else {
-                    val latch = java.util.concurrent.CountDownLatch(1)
-                    main.post {
-                        doMove(s, dx, dy)
-                        latch.countDown()
-                    }
-                    try {
-                        latch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    } catch (_: Exception) {}
+                if (!dx.isFinite() || !dy.isFinite()) return reject(false, "位移参数无效")
+                val ran = runOnMain(300L) {
+                    if (running && svcRef === current && touchEpoch.get() == epoch) doMove(current, dx, dy)
                 }
+                if (!ran) return reply(false) { put("timeout", true); put("error", "执行超时，系统未响应，请重试") }
+                reply(true) { put("x", round1(cx)); put("y", round1(cy)); put("visible", visible) }
             }
-            "click", "tap" -> main.post { doTap(svc!!, 60L) }
-            "longpress", "press" -> main.post { doTap(svc!!, 700L) }
-            "dblclick", "double" -> main.post {
-                doTap(svc!!, 50L)
-                main.postDelayed({ doTap(svc!!, 50L) }, 110L)
+            "click", "tap" -> runTouch(MAIN_EXEC_TIMEOUT_MS, { doTap(it, 60L) }, "点击下发失败")
+            "longpress", "press" -> runTouch(MAIN_EXEC_TIMEOUT_MS, { doTap(it, 700L) }, "长按下发失败")
+            "dblclick", "double" -> {
+                val first = runTouch(MAIN_EXEC_TIMEOUT_MS, { doTap(it, 50L) }, "双击下发失败")
+                if (!JSONObject(first).optBoolean("ok")) return first
+                // 第二下 110ms 后发出，若期间收到「取消触控」会被撤销
+                scheduleTouch(110L) { if (running && svcRef === current) doTap(current, 50L) }
+                first
             }
             "scroll" -> {
                 val dy = args.optDouble("dy", 0.0).toFloat()
-                main.post { doScroll(svc!!, dy) }
+                if (!dy.isFinite()) return reject(false, "滚动参数无效")
+                runTouch(MAIN_EXEC_TIMEOUT_MS, { doScroll(it, dy) }, "滑动下发失败")
             }
-            "back" -> main.post { svc!!.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) }
-            "home" -> main.post { svc!!.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) }
-            "recents", "recent" -> main.post { svc!!.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS) }
-            "show" -> main.post { showCursorOnMain(svc!!) }
-            "hide" -> main.post { hideCursorOnMain() }
-            else -> return JSONObject().put("ok", false)
-                .put("error", "未知指令：" + op).toString()
+            "back", "home", "recents", "recent" -> {
+                val action = when (o) {
+                    "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+                    "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+                    else -> AccessibilityService.GLOBAL_ACTION_RECENTS
+                }
+                var ok = false
+                val ran = runOnMain(MAIN_EXEC_TIMEOUT_MS) {
+                    if (running && svcRef === current) ok = current.performGlobalAction(action)
+                }
+                if (!ran) return reply(false) { put("timeout", true); put("error", "执行超时，系统未响应，请重试") }
+                if (!ok) return reply(false) { put("error", "系统未执行该导航动作") }
+                reply(true) {}
+            }
+            "show" -> {
+                val ran = runOnMain(MAIN_EXEC_TIMEOUT_MS) {
+                    if (running && svcRef === current) showCursorOnMain(current)
+                }
+                if (!ran) return reply(false) { put("timeout", true); put("error", "执行超时，系统未响应，请重试") }
+                if (!visible) return reply(false) {
+                    put("visible", false)
+                    put("error", lastError.ifBlank { "光标显示失败" })
+                }
+                reply(true) { put("visible", true); put("x", round1(cx)); put("y", round1(cy)) }
+            }
+            "hide" -> {
+                val ran = runOnMain(MAIN_EXEC_TIMEOUT_MS) { hideCursorOnMain() }
+                if (!ran) return reply(false) { put("timeout", true); put("error", "执行超时，系统未响应，请重试") }
+                reply(true) { put("visible", false) }
+            }
+            "cancel" -> {
+                val n = cancelPendingTouches()
+                reply(true) { put("cancelled", n); put("visible", visible) }
+            }
+            else -> reject(false, "未知指令：$op")
         }
-        val res = JSONObject().put("ok", true).put("op", o)
-        if (o == "move") {
-            res.put("x", round1(cx)).put("y", round1(cy))
-        }
-        return res.toString()
     }
 
     // ---------- 光标与手势 ----------
 
     private fun doMove(svc: AccessibilityService, dx: Float, dy: Float) {
+        if (!running || svc !== svcRef || !dx.isFinite() || !dy.isFinite() || (dx == 0f && dy == 0f)) return
         if (!visible) showCursorOnMain(svc)
+        refreshCursorTimeout()
         val dm = svc.resources.displayMetrics
         val w = dm.widthPixels.toFloat()
         val h = dm.heightPixels.toFloat()
@@ -388,38 +559,55 @@ object WatchMouse {
         updateCursorPos()
     }
 
-    private fun doTap(svc: AccessibilityService, duration: Long) {
+    private fun doTap(svc: AccessibilityService, duration: Long): Boolean {
+        if (!running || svc !== svcRef) return false
         if (!visible) showCursorOnMain(svc)
-        try {
+        if (!visible) return false
+        refreshCursorTimeout()
+        return try {
             val path = Path().apply { moveTo(cx, cy) }
             val stroke = GestureDescription.StrokeDescription(path, 0, duration)
-            svc.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            val ok = svc.dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(), null, null
+            )
+            if (!ok) lastError = "系统拒绝手势（可能上一次手势尚未结束）"
+            ok
         } catch (e: Exception) {
             lastError = "手势下发失败：" + (e.message ?: "")
+            false
         }
     }
 
-    private fun doScroll(svc: AccessibilityService, dy: Float) {
+    private fun doScroll(svc: AccessibilityService, dy: Float): Boolean {
+        if (!running || svc !== svcRef || !dy.isFinite() || kotlin.math.abs(dy) < 6f) return false
         if (!visible) showCursorOnMain(svc)
+        if (!visible) return false
+        refreshCursorTimeout()
         val dm = svc.resources.displayMetrics
         val h = dm.heightPixels.toFloat()
         val half = dy / 2f
         val y1 = (cy - half).coerceIn(2f, h - 2f)
         val y2 = (cy + half).coerceIn(2f, h - 2f)
-        if (kotlin.math.abs(y2 - y1) < 6f) return
-        try {
+        if (kotlin.math.abs(y2 - y1) < 6f) return false
+        return try {
             val path = Path().apply {
                 moveTo(cx, y1)
                 lineTo(cx, y2)
             }
             val stroke = GestureDescription.StrokeDescription(path, 0, 240)
-            svc.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            val ok = svc.dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(), null, null
+            )
+            if (!ok) lastError = "系统拒绝滑动手势（可能上一次手势尚未结束）"
+            ok
         } catch (e: Exception) {
             lastError = "滑动下发失败：" + (e.message ?: "")
+            false
         }
     }
 
     private fun showCursorOnMain(svc: AccessibilityService) {
+        if (!running || svc !== svcRef) return
         try {
             if (cursorView == null) {
                 cursorSizePx = dp(svc, sizeDp)
@@ -456,6 +644,7 @@ object WatchMouse {
             cx = cx.coerceIn(half, (dm.widthPixels - half).coerceAtLeast(half))
             cy = cy.coerceIn(half, (dm.heightPixels - half).coerceAtLeast(half))
             visible = true
+            refreshCursorTimeout()
             updateCursorPos()
             lastError = ""
         } catch (e: Exception) {
@@ -464,6 +653,7 @@ object WatchMouse {
     }
 
     private fun hideCursorOnMain() {
+        main.removeCallbacks(dismissCursor)
         val v = cursorView
         val wm = cursorWm
         try {
@@ -502,9 +692,9 @@ object WatchMouse {
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
             for (nif in ifaces) {
-                if (!nif.isUp || nif.isLoopback) continue
+                if (!nif.isUp || nif.isLoopback || nif.isPointToPoint || nif.name.startsWith("tun")) continue
                 for (addr in nif.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
                         val host = addr.hostAddress ?: continue
                         if (!out.contains(host)) out.add(host)
                     }
@@ -554,7 +744,7 @@ object WatchMouse {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="mobile-web-app-capable" content="yes">
-<title>腕上鼠标 · 随身智能体</title>
+<title>腕上鼠标 · Lumo</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
 html,body{margin:0;height:100%;background:#0f0f14;color:#eceaf6;font-family:-apple-system,"PingFang SC","HarmonyOS Sans SC",sans-serif;overflow:hidden}
@@ -573,7 +763,11 @@ button.small{font-size:13px}
 </style>
 </head>
 <body>
-<header><b>随身智能体</b> 腕上鼠标<span id="st">连接中…</span></header>
+<header><b>Lumo</b> 腕上鼠标<span id="st">待配对</span></header>
+<form id="pair" style="display:flex;gap:6px;margin-bottom:6px">
+  <input id="code" type="password" inputmode="numeric" autocomplete="off" maxlength="6" required placeholder="手机上的 6 位配对码" style="width:65%;min-width:0;border:0;border-radius:12px;padding:8px">
+  <button class="primary" type="submit">配对</button>
+</form>
 <div id="pad"><div id="hint">在触控区滑动 → 移动手机光标<br>轻点 = 左键 · 按住不动 = 长按</div></div>
 <div class="row"><button id="bBack">返回</button><button id="bHome">主页</button><button id="bRec">最近</button></div>
 <div class="row"><button id="bClick" class="primary">左键</button><button id="bLong">长按</button><button id="bUp">▲上滑</button><button id="bDown">▼下滑</button></div>
@@ -581,13 +775,40 @@ button.small{font-size:13px}
 <script>
 (function(){
   var pad=document.getElementById('pad'), st=document.getElementById('st');
+  var pair=document.getElementById('pair'), input=document.getElementById('code'), key='';
+  var sid=String(Date.now())+'-'+String(Math.floor(Math.random()*1e6));
+  var seq=0;
+  pair.addEventListener('submit',function(e){
+    e.preventDefault();
+    if(input.value.length!==6){st.textContent='请输入 6 位数字';return;}
+    key=input.value;input.value='';send('ping');
+  });
+  function post(body, keepalive){
+    var ctl=(typeof AbortController!=='undefined') ? new AbortController() : null;
+    var timer=ctl ? setTimeout(function(){ if(ctl){try{ctl.abort();}catch(e){}} }, 2500) : 0;
+    var opt={method:'POST',headers:{'Content-Type':'application/json','X-Lumo-Code':key},body:JSON.stringify(body),keepalive:!!keepalive};
+    if(ctl){opt.signal=ctl.signal;}
+    return fetch('/cmd',opt).then(function(r){ if(timer){clearTimeout(timer);} return r.json(); })
+      .then(function(j){ if(timer){clearTimeout(timer);} return j; },
+            function(){ if(timer){clearTimeout(timer);} return {ok:false,timeout:true,error:'回执超时'}; });
+  }
   function send(op, extra){
+    if(!key){st.textContent='请先配对';return;}
     var body={op:op};
+    if(op!=='ping' && op!=='status'){ body.sid=sid; body.seq=++seq; }
     if(extra){for(var k in extra){body[k]=extra[k];}}
-    return fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-      .then(function(r){return r.json();})
-      .then(function(j){ st.textContent = j.ok ? '已连接' : ('失败：' + (j.error||'')); return j; })
-      .catch(function(){ st.textContent='连接断开'; });
+    return post(body,false).then(function(j){
+        if(j.pair){key='';pair.style.display='flex';}
+        if(j.pong){pair.style.display='none';}
+        if(j.ok){ st.textContent='已连接'; }
+        else if(j.timeout || j.expired){ st.textContent=j.error||'回执超时'; }
+        else { st.textContent=j.error||'操作失败'; }
+        return j;
+      });
+  }
+  function sendCancel(){
+    if(!key){return;}
+    try{ post({op:'cancel',sid:sid,seq:++seq},true); }catch(e){}
   }
   function buzz(ms){ if(navigator.vibrate){ try{navigator.vibrate(ms);}catch(e){} } }
   var drag=null, moved=false, longFired=false, lpTimer=null, pendX=0, pendY=0, raf=0;
@@ -603,7 +824,7 @@ button.small{font-size:13px}
     if(!raf){ raf=requestAnimationFrame(flush); }
   }
   pad.addEventListener('pointerdown',function(e){
-    if(drag){return;}
+    if(drag || !key || pair.style.display!=='none'){return;}
     drag={id:e.pointerId,x:e.clientX,y:e.clientY};
     moved=false; longFired=false;
     try{ pad.setPointerCapture(e.pointerId); }catch(err){}
@@ -630,15 +851,23 @@ button.small{font-size:13px}
     drag=null;
   }
   pad.addEventListener('pointerup',endPointer);
-  pad.addEventListener('pointercancel',endPointer);
+  function cancelPointer(){
+    clearTimeout(lpTimer); if(raf){cancelAnimationFrame(raf);}
+    raf=0;pendX=0;pendY=0;
+    var hadDrag=drag!==null;
+    drag=null;
+    if(hadDrag){ sendCancel(); }
+  }
+  pad.addEventListener('pointercancel',cancelPointer);
+  window.addEventListener('blur',cancelPointer);
+  document.addEventListener('visibilitychange',function(){ if(document.hidden){ cancelPointer(); } });
   pad.addEventListener('contextmenu',function(e){e.preventDefault();});
   function bind(id,op){document.getElementById(id).addEventListener('click',function(){ send(op); buzz(10); });}
   bind('bClick','click'); bind('bLong','longpress'); bind('bBack','back'); bind('bHome','home');
   bind('bRec','recents'); bind('bShow','show'); bind('bHide','hide'); bind('bDbl','dblclick');
   document.getElementById('bUp').addEventListener('click',function(){ send('scroll',{dy:-360}); buzz(10); });
   document.getElementById('bDown').addEventListener('click',function(){ send('scroll',{dy:360}); buzz(10); });
-  send('ping');
-  setInterval(function(){ send('ping'); }, 5000);
+  setInterval(function(){ if(key && !document.hidden) send('ping'); }, 8000);
 })();
 </script>
 </body>

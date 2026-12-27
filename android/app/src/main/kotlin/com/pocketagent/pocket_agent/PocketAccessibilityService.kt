@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -13,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -20,6 +22,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 无障碍服务：在用户批准工具调用后，读取当前屏幕的节点树并执行点击 / 滑动 / 输入 / 系统操作。
@@ -31,6 +34,75 @@ class PocketAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: PocketAccessibilityService? = null
             private set
+
+        /** 服务连接/断开序号：Flutter 端用它识别乱序回包，保证 UI 与系统真实状态一致。 */
+        @Volatile
+        var stateSeq: Long = 0L
+            private set
+
+        @Volatile
+        var connectedAt: Long = 0L
+            private set
+
+        @Volatile
+        var lastChangedAt: Long = 0L
+            private set
+
+        private val stateListeners = CopyOnWriteArrayList<(Map<String, Any>) -> Unit>()
+
+        /**
+         * 系统里无障碍开关的真实状态：既要总开关打开，也要「已启用的服务列表」里包含本服务。
+         * 以系统设置为唯一事实来源，不依赖 App 自己的缓存或开关动画。
+         */
+        fun isEnabledInSystem(ctx: Context): Boolean {
+            return try {
+                val cr = ctx.contentResolver
+                val master = Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+                if (master != 1) return false
+                val raw = Settings.Secure.getString(
+                    cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val expected = ComponentName(ctx, PocketAccessibilityService::class.java)
+                val flat = expected.flattenToString()
+                val short = expected.flattenToShortString()
+                val shortClass = "." + expected.className.substringAfterLast('.')
+                raw.split(':').any { entry ->
+                    val s = entry.trim()
+                    if (s.equals(flat, true) || s.equals(short, true)) return@any true
+                    val cn = ComponentName.unflattenFromString(s) ?: return@any false
+                    cn.packageName == expected.packageName &&
+                        (cn.className == expected.className || cn.className == shortClass)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** 一次读取系统开关 + 服务绑定状态，避免分开查询时前后不一致。 */
+        fun stateSnapshot(ctx: Context): Map<String, Any> = mapOf(
+            "enabled" to isEnabledInSystem(ctx),
+            "running" to (instance != null),
+            "seq" to stateSeq,
+            "connectedAt" to connectedAt,
+            "changedAt" to lastChangedAt
+        )
+
+        fun addStateListener(listener: (Map<String, Any>) -> Unit) {
+            if (!stateListeners.contains(listener)) stateListeners.add(listener)
+        }
+
+        fun removeStateListener(listener: (Map<String, Any>) -> Unit) {
+            stateListeners.remove(listener)
+        }
+
+        private fun publishState(ctx: Context) {
+            stateSeq += 1
+            lastChangedAt = System.currentTimeMillis()
+            val snapshot = stateSnapshot(ctx)
+            for (listener in stateListeners) {
+                try { listener(snapshot) } catch (_: Throwable) {}
+            }
+        }
 
         /// 用户最近使用的外部应用（非随身智能体自身）——用于识别「发截图给他那个 / 刚才那个 App」
         @Volatile
@@ -86,6 +158,8 @@ class PocketAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        connectedAt = System.currentTimeMillis()
+        publishState(this)
         try { noteExternalPkg(packageManager, rootInActiveWindow?.packageName?.toString(), packageName) } catch (_: Exception) {}
         // 系统重建无障碍绑定后，若用户之前开着「手表鼠标」则自动恢复
         WatchMouse.onServiceReady(this)
@@ -101,14 +175,22 @@ class PocketAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
-        WatchMouse.shutdown()
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            connectedAt = 0L
+            WatchMouse.shutdown()
+            publishState(this)
+        }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        WatchMouse.shutdown()
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            connectedAt = 0L
+            WatchMouse.shutdown()
+            publishState(this)
+        }
         super.onDestroy()
     }
 

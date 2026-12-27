@@ -27,6 +27,13 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Limit all native dependencies, including OCR and JNI, to a single ARM64 build.
+        if (project.findProperty("target-platform") == "android-arm64") {
+            ndk {
+                abiFilters.clear()
+                abiFilters.add("arm64-v8a")
+            }
+        }
     }
 
     buildTypes {
@@ -55,11 +62,6 @@ flutter {
 dependencies {
     // 小米穿戴第三方 App 能力开放 SDK：小米手环 9 Pro 快应用 interconnect 互联互通
     implementation(files("libs/xms-wearable-lib_1.4_release.aar"))
-    // Shizuku 特权 Binder 通道（用于国行 HyperOS 原生超级岛 XMSF 白名单绕过）
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
-    // HyperIsland ToolKit：小米超级岛标准 JSON 模板与资源 Bundle 构造
-    implementation("io.github.d4viddf:hyperisland_kit:0.4.5")
     // 专注模式屏幕 OCR：ML Kit 中英文文字识别
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")

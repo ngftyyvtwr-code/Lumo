@@ -1,5 +1,6 @@
 package com.pocketagent.pocket_agent
 
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -46,22 +47,34 @@ object WatchBandBridge {
     @Volatile private var lastRxAt: Long = 0L
     @Volatile private var lastOp: String = ""
     @Volatile private var rxCount: Int = 0
+    @Volatile private var bindingNodeId: String = ""
 
     private val listener = OnMessageReceivedListener { did, data -> onMessage(did, data) }
+
+    /** 真实蓝牙状态：系统蓝牙关闭时，任何 SDK 缓存都不能算「已连接」。 */
+    private fun bluetoothReady(): Boolean = try {
+        val bm = appCtx?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        bm?.adapter?.isEnabled == true
+    } catch (_: Throwable) { false }
 
     private val poll = object : Runnable {
         override fun run() {
             if (!started) return
-            if (nodeId.isEmpty() || !listenerReady) refreshNodes()
-            main.postDelayed(this, 8000L)
+            refreshNodes()
+            main.postDelayed(this, 5000L)
         }
     }
 
     /** 启动互联桥（幂等）。可在 WatchMouse.start / 无障碍重连 / App 回到前台时重复调用。 */
     fun start(ctx: Context) {
         appCtx = ctx.applicationContext
-        if (started) {
-            refreshNodes()
+        if (started) return
+        @Suppress("DEPRECATION")
+        val installed = listOf("com.mi.health", "com.xiaomi.wearable").any {
+            try { ctx.packageManager.getApplicationInfo(it, 0).enabled } catch (_: Exception) { false }
+        }
+        if (!installed) {
+            lastError = "本机未安装小米运动健康。用 AstroBox 连接时，请查看下方的手环联动状态。"
             return
         }
         try {
@@ -77,14 +90,25 @@ object WatchBandBridge {
         sdkError = ""
         refreshNodes()
         main.removeCallbacks(poll)
-        main.postDelayed(poll, 8000L)
+        main.postDelayed(poll, 5000L)
     }
 
     /** 停止互联桥（用户关闭手表鼠标时调用）。 */
     fun stop() {
+        if (WatchMouse.isRunning() || FocusCaptureService.isRunning) return
         started = false
         main.removeCallbacks(poll)
+        clearNode()
+    }
+
+    private fun clearNode() {
         val id = nodeId
+        nodeId = ""
+        nodeName = ""
+        bindingNodeId = ""
+        listenerReady = false
+        wearAppInstalled = null
+        permissionAsked = false
         val m = messageApi
         if (id.isNotEmpty() && m != null) {
             try {
@@ -98,19 +122,29 @@ object WatchBandBridge {
     private fun refreshNodes() {
         val api = nodeApi ?: return
         if (appCtx == null) return
+        if (!bluetoothReady()) {
+            clearNode()
+            lastError = "手机蓝牙未开启，无法连接手环"
+            return
+        }
         try {
             api.connectedNodes
                 .addOnSuccessListener { list: List<Node> ->
                     try {
+                        if (!started) return@addOnSuccessListener
                         if (list.isNotEmpty()) {
                             bindNode(list[0])
-                        } else if (nodeId.isEmpty()) {
+                        } else {
+                            clearNode()
                             lastError = "未发现已连接的手环（请先在小米运动健康里连接手环）"
                         }
                     } catch (_: Throwable) {}
                 }
                 .addOnFailureListener { e ->
-                    if (nodeId.isEmpty()) lastError = "查询手环失败：" + (e.message ?: "")
+                    if (started) {
+                        clearNode()
+                        lastError = "暂时无法读取小米运动健康的手环状态"
+                    }
                 }
         } catch (t: Throwable) {
             sdkError = "查询手环异常：" + (t.message ?: t.javaClass.simpleName)
@@ -121,8 +155,11 @@ object WatchBandBridge {
         val id = n.id ?: return
         val name = n.name ?: ""
         if (id == nodeId && listenerReady) return
+        if (id == nodeId && bindingNodeId == id) return
+        if (id != nodeId) clearNode()
         nodeId = id
         nodeName = name
+        bindingNodeId = id
         val a = authApi
         if (!permissionAsked && a != null) {
             permissionAsked = true
@@ -138,7 +175,7 @@ object WatchBandBridge {
             try {
                 api.isWearAppInstalled(id)
                     .addOnSuccessListener { installed: Boolean ->
-                        wearAppInstalled = installed
+                        if (started && nodeId == id) wearAppInstalled = installed
                     }
                     .addOnFailureListener { _ -> }
             } catch (_: Throwable) {}
@@ -147,20 +184,29 @@ object WatchBandBridge {
         try {
             m.addListener(id, listener)
                 .addOnSuccessListener {
+                    if (!started || nodeId != id) {
+                        try { m.removeListener(id) } catch (_: Throwable) {}
+                        return@addOnSuccessListener
+                    }
+                    bindingNodeId = ""
                     listenerReady = true
                     lastError = ""
                 }
                 .addOnFailureListener { e ->
+                    if (!started || nodeId != id) return@addOnFailureListener
+                    bindingNodeId = ""
                     listenerReady = false
                     lastError = "注册手环消息监听失败：" + (e.message ?: "")
                 }
         } catch (t: Throwable) {
+            bindingNodeId = ""
             lastError = "注册监听异常：" + (t.message ?: "")
         }
     }
 
     private fun onMessage(did: String, data: ByteArray) {
         try {
+            if (!started || did != nodeId) return
             lastRxAt = System.currentTimeMillis()
             rxCount++
             val text = String(data, Charsets.UTF_8).trim()
@@ -169,7 +215,9 @@ object WatchBandBridge {
             val op = args.optString("op", args.optString("cmd", ""))
             if (op.isEmpty()) return
             lastOp = op
-            val resp = WatchMouse.executeCommand(op, args)
+            val resp = if (op in setOf("focus_pause", "focus_resume", "focus_status", "pause", "resume")) {
+                FocusCaptureService.handleWatchCommand(text)
+            } else WatchMouse.executeCommand(op, args)
             // move 频率高（~20 次/秒），只在失败时回包；其余指令都回包便于手环显示状态
             if (op.lowercase() != "move") {
                 reply(resp)
@@ -197,29 +245,35 @@ object WatchBandBridge {
     }
 
     /** 让手环直接打开「腕上鼠标」快应用（launchWearApp 的 path 形如 "/pages/index"）。 */
-    fun launchOnBand(): String {
+    fun launchOnBand(complete: (String) -> Unit) {
         val api = nodeApi
-        if (api == null || !started) {
-            return JSONObject().put("ok", false).put("error", "手环互联桥未启动").toString()
-        }
         val id = nodeId
-        if (id.isEmpty()) {
-            return JSONObject().put("ok", false)
-                .put("error", "没有已连接的小米手环：请先在小米运动健康里连接手环，并确认手环快应用已安装").toString()
+        val done = java.util.concurrent.atomic.AtomicBoolean()
+        fun finish(error: String?) {
+            if (!done.compareAndSet(false, true)) return
+            val result = JSONObject().put("ok", error == null)
+            if (error != null) result.put("error", error)
+            main.post { complete(result.toString()) }
         }
-        return try {
+        if (!started || !listenerReady || api == null || id.isEmpty() || wearAppInstalled == false) {
+            finish("请通过小米运动健康连接手环并安装快应用")
+            return
+        }
+        try {
             api.launchWearApp(id, "/pages/index")
-            JSONObject().put("ok", true).toString()
-        } catch (t: Throwable) {
-            JSONObject().put("ok", false).put("error", t.message ?: "打开失败").toString()
-        }
+                .addOnSuccessListener { finish(null) }
+                .addOnFailureListener { finish("无法打开手环快应用，请在手环上手动打开") }
+            main.postDelayed({ finish("手环未回应，请检查连接") }, 6000L)
+        } catch (_: Throwable) { finish("打开快应用失败") }
     }
 
     /** 给 WatchMouse.status() 内嵌的手环桥状态。 */
     fun statusJson(): JSONObject {
+        val bt = bluetoothReady()
         val o = JSONObject()
         o.put("started", started)
-        o.put("connected", nodeId.isNotEmpty() && listenerReady)
+        o.put("bluetooth_on", bt)
+        o.put("connected", started && bt && nodeId.isNotEmpty() && listenerReady && wearAppInstalled != false)
         o.put("node_name", nodeName)
         o.put("listener", listenerReady)
         o.put("rx_count", rxCount)

@@ -17,9 +17,12 @@ class WatchMouseStatus {
   final double speed;
   final List<String> ips;
   final String error;
+  final String browserCode;
+  final bool astroConnected, astroUpdated, astroActive, astroMouse;
 
   // 小米手环互联桥（小米穿戴 SDK）状态
   final bool bandStarted;
+  final bool bandBluetoothOn;
   final bool bandConnected;
   final String bandName;
   final bool? bandWearAppInstalled;
@@ -38,7 +41,13 @@ class WatchMouseStatus {
     required this.speed,
     required this.ips,
     required this.error,
+    this.browserCode = '',
+    this.astroConnected = false,
+    this.astroUpdated = false,
+    this.astroActive = false,
+    this.astroMouse = false,
     this.bandStarted = false,
+    this.bandBluetoothOn = false,
     this.bandConnected = false,
     this.bandName = '',
     this.bandWearAppInstalled,
@@ -47,6 +56,7 @@ class WatchMouseStatus {
   });
 
   factory WatchMouseStatus.fromMap(Map m) {
+    final astro = m['astro'] is Map ? m['astro'] as Map : const {};
     final rawIps = m['ips'];
     final ips = <String>[];
     if (rawIps is List) {
@@ -67,8 +77,16 @@ class WatchMouseStatus {
       speed: (m['speed'] is num) ? (m['speed'] as num).toDouble() : 1.5,
       ips: ips,
       error: (m['error'] ?? '').toString(),
+      browserCode: (m['browserCode'] ?? '').toString(),
+      // 连接状态以真实蓝牙/互联链路为准：插件未确认可达或手机蓝牙关闭时一律不算已连接
+      astroConnected: astro['connected'] == true && astro['reachable'] != false,
+      astroUpdated: astro['exchange'] == true,
+      astroActive: astro['watch_active'] == true && astro['interconnect'] == true &&
+          astro['connected'] == true && astro['reachable'] != false,
+      astroMouse: astro['mouse_enabled'] == true,
       bandStarted: band?['started'] == true,
-      bandConnected: band?['connected'] == true,
+      bandBluetoothOn: band?['bluetooth_on'] == true,
+      bandConnected: band?['connected'] == true && band?['bluetooth_on'] != false,
       bandName: (band?['node_name'] ?? '').toString(),
       bandWearAppInstalled: (band?['wear_app_installed'] is bool)
           ? band!['wear_app_installed'] as bool
@@ -113,13 +131,19 @@ class WatchMouse {
     }
   }
 
-  /// 启动：开 HTTP 服务并显示光标
+  /// 启动后保持光标隐藏，直到收到实际操作。
   static Future<WatchMouseStatus> start() => _call('watchMouseStart');
 
   /// 停止：关 HTTP 服务并移除光标
   static Future<WatchMouseStatus> stop() => _call('watchMouseStop');
 
   static Future<WatchMouseStatus> status() => _call('watchMouseStatus');
+
+  static Future<WatchMouseStatus> allowAstroMouse(bool enabled) =>
+      _call('astroMouse', {'enabled':enabled});
+
+  static Future<WatchMouseStatus> setVisible(bool visible) =>
+      _call('watchMouseVisibility', {'visible': visible});
 
   /// 调整光标大小（dp）与移动灵敏度（倍率）
   static Future<WatchMouseStatus> config({
@@ -137,6 +161,16 @@ class WatchMouse {
       return {'ok': false, 'error': '返回格式异常'};
     } catch (e) {
       return {'ok': false, 'error': '$e'};
+    }
+  }
+
+  /// 手环互联依赖本机「小米运动健康」：已安装就打开它，未安装跳应用商店安装页。返回提示文案。
+  static Future<String> openBandInstallGuide() async {
+    try {
+      final raw = await _ch.invokeMethod<String>('watchBandInstallGuide');
+      return (raw ?? '').trim();
+    } catch (e) {
+      return '请在应用商店搜索并安装「小米运动健康」，连接手环后回到 Lumo';
     }
   }
 }

@@ -504,13 +504,13 @@ class WorkBuddyUiClient {
 
     final cleanPrompt = prompt.trim();
     if (cleanPrompt.isEmpty) {
-      return finish(const WorkBuddyResult(ok: false, error: '发送给 WorkBuddy 的内容为空'));
+      return await finish(const WorkBuddyResult(ok: false, error: '发送给 WorkBuddy 的内容为空'));
     }
 
     try {
       final a11yOk = await _checkAccessibility();
       if (!a11yOk) {
-        return finish(const WorkBuddyResult(
+        return await finish(const WorkBuddyResult(
           ok: false,
           error: '无障碍服务未连接或已关闭（请到系统无障碍设置重新开启「Lumo · 屏幕操作」）',
         ));
@@ -539,7 +539,7 @@ class WorkBuddyUiClient {
         openRaw = await _invoke('openApp', {'app': packageName, 'noReset': true});
         openJson = _tryDecode(openRaw);
         if (openJson['ok'] != true) {
-          return finish(WorkBuddyResult(
+          return await finish(WorkBuddyResult(
             ok: false,
             error: '无法打开 WorkBuddy：${openJson['error'] ?? openRaw}',
           ));
@@ -557,7 +557,7 @@ class WorkBuddyUiClient {
         }
       }
       if (!inPackage) {
-        return finish(WorkBuddyResult(
+        return await finish(WorkBuddyResult(
           ok: false,
           error: 'WorkBuddy 未能在前台打开（当前界面包名：${snap.pkg.isEmpty ? "未知" : snap.pkg}）',
         ));
@@ -575,7 +575,7 @@ class WorkBuddyUiClient {
           await _delay(const Duration(milliseconds: 600));
           snap = await _dump(maxText: 800, maxNodes: 300);
           if (!isInPackage(snap)) {
-            return finish(const WorkBuddyResult(ok: false, error: '关闭弹窗后离开了 WorkBuddy 界面'));
+            return await finish(const WorkBuddyResult(ok: false, error: '关闭弹窗后离开了 WorkBuddy 界面'));
           }
         }
       }
@@ -590,17 +590,17 @@ class WorkBuddyUiClient {
         inputBox = findInputBox(snap);
       }
       if (inputBox == null) {
-        return finish(const WorkBuddyResult(ok: false, error: '在 WorkBuddy 首页/对话页未找到输入框'));
+        return await finish(const WorkBuddyResult(ok: false, error: '在 WorkBuddy 首页/对话页未找到输入框'));
       }
 
       // 3) 点击输入框进入输入态
       if (!await _tapNode(inputBox, '输入框')) {
-        return finish(const WorkBuddyResult(ok: false, error: '点击 WorkBuddy 输入框失败'));
+        return await finish(const WorkBuddyResult(ok: false, error: '点击 WorkBuddy 输入框失败'));
       }
       await _delay(const Duration(milliseconds: 800));
       snap = await _dump(maxText: 1000, maxNodes: 350);
       if (!isInPackage(snap)) {
-        return finish(const WorkBuddyResult(ok: false, error: '点击输入框后未停留在 WorkBuddy'));
+        return await finish(const WorkBuddyResult(ok: false, error: '点击输入框后未停留在 WorkBuddy'));
       }
 
       // 4) 输入文本（无障碍 ACTION_SET_TEXT 支持中文），并校验已写入
@@ -631,7 +631,7 @@ class WorkBuddyUiClient {
         curEt = readEtText();
       }
       if (!inputOk && curEt.trim().isEmpty) {
-        return finish(WorkBuddyResult(
+        return await finish(WorkBuddyResult(
           ok: false,
           error: '向 WorkBuddy 输入框写入文本失败：${_tryDecode(inputRaw)['error'] ?? inputRaw}',
         ));
@@ -645,14 +645,14 @@ class WorkBuddyUiClient {
         sendBtn = findSendButton(snap);
       }
       if (sendBtn == null) {
-        return finish(const WorkBuddyResult(
+        return await finish(const WorkBuddyResult(
           ok: false,
           error: '输入完成后未找到「发送消息」按钮（WorkBuddy 界面可能已改版）',
         ));
       }
       final promptSignatureBefore = norm(curEt);
       if (!await _tapNode(sendBtn, '发送消息')) {
-        return finish(const WorkBuddyResult(ok: false, error: '点击「发送消息」按钮失败'));
+        return await finish(const WorkBuddyResult(ok: false, error: '点击「发送消息」按钮失败'));
       }
 
       // 6) 确认消息已发出（输入框清空 / 出现停止按钮 / 回复区开始变化）
@@ -687,7 +687,7 @@ class WorkBuddyUiClient {
 
       while (elapsedLogicalMs < timeout.inMilliseconds) {
         if (cancelled()) {
-          return finish(const WorkBuddyResult(ok: false, error: '已取消（用户主动停止）'));
+          return await finish(const WorkBuddyResult(ok: false, error: '已取消（用户主动停止）'));
         }
         snap = await _dump(maxText: 3000, maxNodes: 600);
         final nowMs = elapsedLogicalMs;
@@ -729,7 +729,7 @@ class WorkBuddyUiClient {
       }
 
       if (lastReply.isEmpty) {
-        return finish(WorkBuddyResult(
+        return await finish(WorkBuddyResult(
           ok: false,
           error: 'WorkBuddy 在 ${timeout.inSeconds} 秒内未返回可读取的回复（超时或回复结构未识别）',
         ));
@@ -865,14 +865,14 @@ class WorkBuddyUiClient {
       diag['copyBtnFound'] = copyBtnFound;
       diag['copiedLen'] = copiedLen;
 
-      return finish(WorkBuddyResult(
+      return await finish(WorkBuddyResult(
         ok: true,
         reply: finalReply,
         viaCopy: viaCopy,
         diagnostics: diag,
       ));
     } catch (e) {
-      return finish(WorkBuddyResult(ok: false, error: 'WorkBuddy 驱动异常：$e'));
+      return await finish(WorkBuddyResult(ok: false, error: 'WorkBuddy 驱动异常：$e'));
     }
   }
 

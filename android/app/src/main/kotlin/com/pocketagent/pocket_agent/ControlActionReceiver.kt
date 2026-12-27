@@ -62,7 +62,7 @@ class ControlActionReceiver : BroadcastReceiver() {
                     TaskRuntime.lastStepText,
                     TaskRuntime.isPaused
                 )
-                OverlayController.update(TaskRuntime.lastStepText, TaskRuntime.isPaused)
+
                 TaskRuntime.emit(
                     mapOf(
                         "type" to "pauseChanged",

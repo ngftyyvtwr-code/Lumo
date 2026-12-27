@@ -60,6 +60,48 @@ class FocusCaptureService : Service() {
         @Volatile
         private var activeService: FocusCaptureService? = null
 
+        @Volatile var deliveryStatus = ""
+            private set
+
+        @Volatile private var syncEnabled = true
+
+        fun setSyncEnabled(enabled: Boolean) {
+            syncEnabled = enabled
+            activeService?.apply {
+                epoch.incrementAndGet()
+                lastQuestionText = ""
+                lastQuestionAt = 0L
+                deliveryStatus = if (enabled) "" else "手环消息已关闭，已停止识别"
+                updateForegroundNotification()
+            }
+        }
+
+        fun connectionChanged() {
+            val service = activeService ?: return
+            if (!isRunning) return
+            val ready = WatchFocusBridge.readyForDelivery()
+            if (service.lastReady && !ready) {
+                service.epoch.incrementAndGet()
+                service.lastQuestionText = ""
+                service.lastQuestionAt = 0L
+                deliveryStatus = ""
+            }
+            service.lastReady = ready
+            if (service.notificationLine() != service.lastNotice) service.updateForegroundNotification()
+        }
+
+        fun displayStatus(): String {
+            val bridge = WatchFocusBridge.diagnostics()
+            return when {
+                !isRunning || isPaused -> deliveryStatus
+                !syncEnabled -> "手环消息已关闭，已停止识别"
+                !bridge.optBoolean("reachable") -> "等待 AstroBox 插件响应，暂不识别"
+                bridge.optBoolean("multiple") -> "连接了多台设备，请在 AstroBox 只保留目标手环"
+                !bridge.optBoolean("connected") -> "等待手环连接，暂不识别"
+                else -> deliveryStatus
+            }
+        }
+
         fun handleWatchCommand(rawMessage: String): String {
             val command = try {
                 if (rawMessage.startsWith("{")) JSONObject(rawMessage) else JSONObject().put("op", rawMessage)
@@ -81,13 +123,16 @@ class FocusCaptureService : Service() {
     private lateinit var captureHandler: Handler
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val processingFrame = AtomicBoolean(false)
+    private var lastReady = false
+    @Volatile private var lastNotice = ""
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var lastFrameAt = 0L
-    private var lastQuestionAt = 0L
-    private var lastQuestionText = ""
+    private val epoch = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var lastQuestionAt = 0L
+    @Volatile private var lastQuestionText = ""
 
     private lateinit var latinRecognizer: TextRecognizer
     private lateinit var chineseRecognizer: TextRecognizer
@@ -103,10 +148,19 @@ class FocusCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeService = this
+        deliveryStatus = ""
+        syncEnabled = try {
+            val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(STATE_KEY, null)
+            raw != null && JSONObject(raw).optBoolean("watchAutoSync", true)
+        } catch (_: Exception) { false }
         captureThread = HandlerThread("LightyuFocusCapture").apply { start() }
         captureHandler = Handler(captureThread.looper)
-        latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        chineseRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        try {
+            latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            chineseRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        } catch (_: Exception) {
+            deliveryStatus = "文字识别组件初始化失败，请重新打开专注模式"
+        }
         createNotificationChannel()
         WatchFocusBridge.start(applicationContext)
     }
@@ -127,6 +181,7 @@ class FocusCaptureService : Service() {
     private fun startCapture(intent: Intent) {
         try {
             startAsForeground()
+            check(::latinRecognizer.isInitialized && ::chineseRecognizer.isInitialized)
 
             val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
             @Suppress("DEPRECATION")
@@ -151,8 +206,6 @@ class FocusCaptureService : Service() {
             imageReader = reader
             reader.setOnImageAvailableListener(::onImageAvailable, captureHandler)
 
-            isRunning = true
-            isPaused = false
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "Lightyu AI Focus Mode",
                 width,
@@ -163,8 +216,14 @@ class FocusCaptureService : Service() {
                 null,
                 captureHandler,
             ) ?: throw IllegalStateException("无法创建屏幕读取通道")
+            isPaused = false
+            isRunning = true
+            lastReady = WatchFocusBridge.readyForDelivery()
+            WatchFocusBridge.refresh()
+            try { WatchBandBridge.start(applicationContext) } catch (_: Exception) {}
             updateForegroundNotification()
         } catch (_: Exception) {
+            if (deliveryStatus.isBlank()) deliveryStatus = "屏幕读取启动失败，请重新授权"
             isRunning = false
             releaseCapture()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -180,11 +239,14 @@ class FocusCaptureService : Service() {
         } ?: return
 
         val now = SystemClock.elapsedRealtime()
-        if (isPaused || now - lastFrameAt < 2_200L || !processingFrame.compareAndSet(false, true)) {
+        if (!isRunning || isPaused || !syncEnabled || !WatchFocusBridge.readyForDelivery() ||
+            now - lastFrameAt < 2_200L || !processingFrame.compareAndSet(false, true)) {
             image.close()
             return
         }
         lastFrameAt = now
+        val frameEpoch = epoch.get()
+        fun current() = isRunning && !isPaused && syncEnabled && activeService === this && epoch.get() == frameEpoch
 
         val bitmap = try {
             imageToBitmap(image)
@@ -198,42 +260,52 @@ class FocusCaptureService : Service() {
             return
         }
 
-        val input = InputImage.fromBitmap(bitmap, 0)
-        val latinTask = latinRecognizer.process(input)
-        val chineseTask = chineseRecognizer.process(input)
-        Tasks.whenAllComplete(latinTask, chineseTask).addOnCompleteListener {
-            val latinText = if (latinTask.isSuccessful) latinTask.result?.text.orEmpty() else ""
-            val chineseText = if (chineseTask.isSuccessful) chineseTask.result?.text.orEmpty() else ""
-            bitmap.recycle()
-
-            val recognized = if (chineseText.any { it.code in 0x4E00..0x9FFF }) {
-                chineseText
-            } else {
-                latinText.ifBlank { chineseText }
-            }
-            val question = recognized.replace(Regex("\\s+"), " ").trim()
-            if (!isRunning || isPaused || !looksLikeQuestion(question) || shouldSkipDuplicate(question)) {
-                processingFrame.set(false)
-                return@addOnCompleteListener
-            }
-
-            lastQuestionText = question
-            lastQuestionAt = SystemClock.elapsedRealtime()
-            ioExecutor.execute {
+        try {
+            val input = InputImage.fromBitmap(bitmap, 0)
+            val latinTask = latinRecognizer.process(input)
+            val chineseTask = chineseRecognizer.process(input)
+            Tasks.whenAllComplete(latinTask, chineseTask).addOnCompleteListener {
+                bitmap.recycle()
+                var scheduled = false
                 try {
-                    val answer = askCurrentModel(question)
-                    if (isRunning && !isPaused && !answer.isNullOrBlank() && !answer.contains("NO_QUESTION", ignoreCase = true)) {
-                        sendToAstroBox(answer)
+                    if (!current()) return@addOnCompleteListener
+                    val latin = if (latinTask.isSuccessful) latinTask.result?.text.orEmpty() else ""
+                    val chinese = if (chineseTask.isSuccessful) chineseTask.result?.text.orEmpty() else ""
+                    val recognized = if (chinese.any { it.code in 0x4E00..0x9FFF }) chinese else latin.ifBlank { chinese }
+                    val question = recognized.replace(Regex("\\s+"), " ").trim()
+                    if (!looksLikeQuestion(question) || shouldSkipDuplicate(question)) return@addOnCompleteListener
+                    lastQuestionText = question
+                    lastQuestionAt = SystemClock.elapsedRealtime()
+                    ioExecutor.execute {
+                        try {
+                            if (!current() || !WatchFocusBridge.readyForDelivery()) return@execute
+                            deliveryStatus = "已识别问题，正在等待模型回答"
+                            val answer = askCurrentModel(question)
+                            if (!current()) return@execute
+                            val result = when {
+                                answer.isNullOrBlank() -> "模型未返回回答，请检查所选渠道"
+                                answer.contains("NO_QUESTION", ignoreCase = true) -> "等待新的问题"
+                                !WatchFocusBridge.readyForDelivery() -> "手环已断开，本次回答未发送"
+                                else -> sendToAstroBox(answer)
+                            }
+                            if (current()) deliveryStatus = result
+                        } catch (_: Exception) {
+                            if (current()) deliveryStatus = "模型请求失败，请检查网络或渠道"
+                        } finally {
+                            processingFrame.set(false)
+                        }
                     }
+                    scheduled = true
                 } catch (_: Exception) {
-                    // Focus mode has no phone popups. A later changed screen can be processed again.
+                    if (current()) deliveryStatus = "识别中断，请稍后重试"
                 } finally {
-                    processingFrame.set(false)
+                    if (!scheduled) processingFrame.set(false)
                 }
             }
-        }.addOnFailureListener {
-            bitmap.recycle()
+        } catch (_: Exception) {
+            // The service may have stopped while ML Kit was accepting a frame.
             processingFrame.set(false)
+            if (current()) deliveryStatus = "文字识别暂时不可用"
         }
     }
 
@@ -319,7 +391,9 @@ class FocusCaptureService : Service() {
         if (apiKey.isEmpty()) {
             // 完整版把 API Key 加密后存为 apiKeyEnc（Android Keystore AES-GCM）
             val enc = channel.optString("apiKeyEnc").trim()
-            if (enc.isNotEmpty()) {
+            if (enc.startsWith("plainb64:")) {
+                apiKey = String(android.util.Base64.decode(enc.removePrefix("plainb64:"), android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+            } else if (enc.isNotEmpty()) {
                 apiKey = KeyStoreCrypto.decrypt(enc)?.trim().orEmpty()
             }
         }
@@ -381,25 +455,38 @@ class FocusCaptureService : Service() {
         }
     }
 
-    private fun sendToAstroBox(answer: String) {
-        if (!isRunning || isPaused) return
+    private fun sendToAstroBox(answer: String): String {
+        if (!isRunning || isPaused || !syncEnabled) return "已取消发送"
         val compact = answer.replace(Regex("\\s+"), " ").trim()
-        if (compact.isEmpty()) return
+        if (compact.isEmpty()) return "没有可发送的内容"
         val safeAnswer = truncateCodePoints(compact, 230)
         val payload = JSONObject()
             .put("title", "专注模式")
             .put("text", safeAnswer)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val connection = URL("http://127.0.0.1:42873/notify").openConnection() as HttpURLConnection
-        try {
+        val connection = URL("http://127.0.0.1:42873/notify")
+            .openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
+        return try {
             connection.requestMethod = "POST"
-            connection.connectTimeout = 2_000
-            connection.readTimeout = 2_000
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 1500
+            connection.readTimeout = 5000
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            if (!isRunning || isPaused || !syncEnabled) return "已取消发送"
             connection.outputStream.use { it.write(payload) }
-            connection.responseCode
+            when (connection.responseCode) {
+                in 200..299 -> {
+                    val result = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                    if (result.optBoolean("ok")) "回答已交给 AstroBox，请在手环查看" else "AstroBox 未接受回答"
+                }
+                409 -> "请在 AstroBox 只连接目标手环，本次回答未发送"
+                401, 403 -> "请在 AstroBox 中允许穿戴设备通知"
+                else -> "手环通知发送失败，请检查 AstroBox"
+            }
+        } catch (_: Exception) {
+            "未收到 AstroBox 回执，请检查手环通知"
         } finally {
             connection.disconnect()
         }
@@ -439,7 +526,16 @@ class FocusCaptureService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
+    private fun notificationLine(): String = when {
+        !isRunning -> "正在准备屏幕共享"
+        isPaused -> "已暂停识别，可从手机或手环继续"
+        !syncEnabled || !WatchFocusBridge.readyForDelivery() -> displayStatus()
+        else -> "正在识别屏幕，答案将发送到手环"
+    }
+
     private fun buildNotification(): Notification {
+        val line = notificationLine()
+        lastNotice = line
         val stopIntent = Intent(this, FocusCaptureService::class.java).apply { action = ACTION_STOP }
         val stopPendingIntent = PendingIntent.getService(
             this,
@@ -464,7 +560,7 @@ class FocusCaptureService : Service() {
         val notification = builder
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("Lumo 专注模式")
-            .setContentText(if (isPaused) "已暂停屏幕识别；可从手环继续" else "正在只读识别屏幕；答案只发送到手环")
+            .setContentText(line)
             .setContentIntent(openAppPendingIntent)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setOngoing(true)
@@ -476,8 +572,12 @@ class FocusCaptureService : Service() {
             this,
             notification,
             frontTitle = "Lumo",
-            title = if (isPaused) "已暂停" else "正在识别",
-            content = if (isPaused) "可从手环继续" else "答案只发送到手环",
+            title = when {
+                isPaused -> "已暂停"
+                !isRunning || !syncEnabled || !WatchFocusBridge.readyForDelivery() -> "等待中"
+                else -> "正在识别"
+            },
+            content = line,
             islandTimeoutSeconds = 43_200,
         )
         return notification
@@ -494,15 +594,20 @@ class FocusCaptureService : Service() {
         when (op) {
             "focus_status", "status" -> return watchState(if (isRunning) if (isPaused) "已暂停" else "正在识别" else "专注模式未运行")
             "focus_pause", "pause" -> {
-                if (isRunning) {
+                if (isRunning && !isPaused) {
                     isPaused = true
+                    epoch.incrementAndGet()
+                    WatchFocusBridge.refresh()
                     updateForegroundNotification()
                 }
                 return watchState(if (isRunning) "已暂停" else "专注模式未运行")
             }
             "focus_resume", "resume" -> {
-                if (isRunning) {
+                if (isRunning && isPaused) {
+                    epoch.incrementAndGet()
+                    deliveryStatus = ""
                     isPaused = false
+                    WatchFocusBridge.refresh()
                     lastQuestionAt = 0L
                     lastQuestionText = ""
                     updateForegroundNotification()
@@ -519,11 +624,16 @@ class FocusCaptureService : Service() {
     }
 
     private fun updateForegroundNotification() {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+        if (!isRunning || activeService !== this) return
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) { lastNotice = "" }
     }
 
-    private fun releaseCapture(stopProjection: Boolean = true) {
+    @Synchronized private fun releaseCapture(stopProjection: Boolean = true) {
         isRunning = false
+        epoch.incrementAndGet()
+        WatchFocusBridge.refresh()
         isPaused = false
         imageReader?.setOnImageAvailableListener(null, null)
         imageReader?.close()
@@ -544,6 +654,7 @@ class FocusCaptureService : Service() {
     override fun onDestroy() {
         releaseCapture()
         if (activeService === this) activeService = null
+        WatchBandBridge.stop()
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (::latinRecognizer.isInitialized) latinRecognizer.close()
         if (::chineseRecognizer.isInitialized) chineseRecognizer.close()

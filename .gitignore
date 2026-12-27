@@ -57,3 +57,10 @@ astrobox-bridge/dist/
 key.properties
 *.keystore
 *.jks
+
+# 手环快应用
+watch-app/node_modules/
+watch-app/src/build/
+*.rpk
+*.abp
+*.apk

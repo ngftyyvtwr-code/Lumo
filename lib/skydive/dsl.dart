@@ -104,7 +104,7 @@ const Map<String, _VerbSpec> _verbSpecs = {
   'key': _VerbSpec(1000, 5000, {'ttl'}),
   'scroll': _VerbSpec(1000, 5000, {'dir', 'step', 'ttl', 'at', 'hash'}),
   'open': _VerbSpec(2000, 10000, {'ttl'}),
-  'wait': _VerbSpec(1000, 1000, {}),
+  'wait': _VerbSpec(1000, 6000, {}),
   'ask': _VerbSpec(8000, 60000, {'ttl'}),
   'done': _VerbSpec(1000, 1000, {}),
   'noop': _VerbSpec(1000, 1000, {}),
@@ -121,6 +121,10 @@ const Map<String, _VerbSpec> _verbSpecs = {
   // 本地回放已保存的技能宏（参数格式同 ddz：技能名 或 技能名|key=value），无需逐步模型决策
   'skill': _VerbSpec(30000, 120000, {'ttl'}),
 };
+
+/// wait 最长可等待毫秒数（模型常输出 wait 1500 / wait 2000 等按秒计的值，放宽到 5 秒，
+/// 超过上限才报 E01；等待本身是本地动作，不占屏幕 TTL 预算）。
+const int maxWaitMs = 5000;
 
 const List<String> keyNames = [
   'BACK',
@@ -683,8 +687,8 @@ class DslParser {
         return DslAction(verb: verb, keyName: k);
       case 'wait':
         final ms = _readInt('毫秒数');
-        if (ms < 0 || ms > 1000) {
-          throw DslError('E01', 'wait 范围 0~1000 ms', i);
+        if (ms < 0 || ms > maxWaitMs) {
+          throw DslError('E01', 'wait 范围 0~$maxWaitMs ms', i);
         }
         return DslAction(verb: verb, waitMs: ms);
       case 'call':

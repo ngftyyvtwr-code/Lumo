@@ -18,6 +18,7 @@ internal object HyperIslandNotification {
         content: String,
         islandTimeoutSeconds: Int,
     ) {
+        if (!HyperIsland.enabled(context)) return
         val picInfo = JSONObject().put("type", 1).put("pic", APP_PICTURE)
         val textInfo = JSONObject()
             .put("frontTitle", frontTitle)
@@ -38,7 +39,9 @@ internal object HyperIslandNotification {
             .put("smallIslandArea", JSONObject().put("picInfo", picInfo))
         val paramV2 = JSONObject()
             .put("protocol", 1)
-            .put("business", "education")
+            .put("business", "pocket_agent_task")
+            .put("reopen", "reopen")
+            .put("ticker", title.take(12))
             .put("islandFirstFloat", true)
             .put("enableFloat", false)
             .put("updatable", true)
@@ -48,7 +51,7 @@ internal object HyperIslandNotification {
             .put(
                 "baseInfo",
                 JSONObject()
-                    .put("title", frontTitle)
+                    .put("title", "$frontTitle · $title")
                     .put("content", content)
                     .put("type", 2),
             )
@@ -60,7 +63,7 @@ internal object HyperIslandNotification {
         notification.extras.putBundle(
             "miui.focus.pics",
             Bundle().apply {
-                putParcelable(APP_PICTURE, Icon.createWithResource(context, R.mipmap.ic_launcher))
+                putParcelable(APP_PICTURE, Icon.createWithResource(context, R.drawable.ic_stat_pocket))
             },
         )
     }

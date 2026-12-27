@@ -1,12 +1,12 @@
 # Lumo 手环联动插件（AstroBox）
 
-AstroBox API Level 4 插件（Rust / WASM）。它在 `127.0.0.1:42873` 开本机 HTTP 服务，负责两条链路：把 Lumo 的回答作为 AstroBox 通知发给手环；接收「Lumo 专注控制」快应用的暂停/继续指令，并转给手机 App 的专注服务。
+AstroBox API Level 4 插件（Rust / WASM，当前版本 1.3.7）。它在 `127.0.0.1:42873` 开本机 HTTP 服务，负责两条链路：把 Lumo 的回答作为 AstroBox 通知发给手环；接收「Lumo 专注控制」快应用的暂停/继续指令，并转给手机 App 的专注服务。
 
 权限：`http-server`、`device`、`notification`、`interconnect`。服务只绑定回环地址，不对局域网开放；插件不接收 API Key。
 
 ## 本机 HTTP 接口
 
-- `GET /health`：返回 AstroBox 当前已连接设备和互联接收是否已注册。
+- `GET /health`：返回 AstroBox 当前已连接设备、互联接收是否已注册；1.3.2+ 额外返回 `register_error`（最近一次互联注册失败原因，如 `permission denied`）、`register_tries`、`registered_count`、`scanned_devices`，版本字段 `version`。
 - `POST /notify`：发送手环通知，JSON 为 `{"title":"Lumo","text":"回答内容"}`。
 - `GET /watch/commands`：手机 App 轮询待处理的专注控制指令。
 - `POST /watch/reply`：手机 App 回传指令处理状态，插件再经 AstroBox Interconnect 发回手环。

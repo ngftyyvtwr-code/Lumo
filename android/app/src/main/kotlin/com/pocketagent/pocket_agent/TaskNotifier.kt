@@ -149,7 +149,11 @@ object TaskNotifier {
                     mapOf("token" to TaskRuntime.currentToken)
                 )
             )
-            return b.build()
+            return b.build().also { n ->
+                if (HyperIsland.taskEnabled) HyperIslandNotification.attach(
+                    context,n,"Lumo",if (paused) "已暂停" else if (pendingId.isNotEmpty()) "等待确认" else "任务运行中",
+                    text.take(100),43200)
+            }
         }
         val title = if (paused) "随身智能体已暂停" else "随身智能体运行中"
         val b = baseBuilder(context, CHANNEL_CONTROL)
@@ -181,7 +185,11 @@ object TaskNotifier {
                 mapOf("token" to TaskRuntime.currentToken)
             )
         )
-        return b.build()
+        return b.build().also { n ->
+                if (HyperIsland.taskEnabled) HyperIslandNotification.attach(
+                    context,n,"Lumo",if (paused) "已暂停" else if (pendingId.isNotEmpty()) "等待确认" else "任务运行中",
+                    text.take(100),43200)
+            }
     }
 
     fun updateRunningNotification(context: Context, text: String, paused: Boolean) {

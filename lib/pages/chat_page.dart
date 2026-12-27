@@ -12,7 +12,9 @@ import '../astrobox_bridge.dart';
 import '../models.dart';
 import '../phone_control.dart';
 import '../permission_guide.dart';
+import '../permission_policy.dart';
 import '../app_switch_guard.dart';
+import '../ocr_receipt.dart';
 import '../skills.dart';
 import '../skydive/dsl.dart';
 import '../skydive/executor.dart';
@@ -27,6 +29,7 @@ import '../widgets/approval_sheet.dart';
 import '../widgets/composer.dart';
 import '../widgets/message_item.dart';
 import 'settings_page.dart';
+import 'permission_page.dart';
 import 'session_drawer.dart';
 import 'memory_page.dart';
 import 'skills_page.dart';
@@ -95,6 +98,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (_startupPermissionChecked) return;
       _startupPermissionChecked = true;
       _refreshForegroundAppCache();
+      // 首次启动先走「想让 Lumo 帮你做哪些事」能力引导（选能力 → 逐项开启 / 跳过），再走原有权限检查
+      if (!store.onboardingDone && mounted) {
+        await Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => CapabilityOnboardingPage(store: store),
+        ));
+        if (!mounted) return;
+        store.setOnboardingDone(true);
+      }
       if (store.askPermissionsOnLaunch && mounted) {
         await _checkSystemPermissions(fromLaunch: true);
       }
@@ -170,6 +181,28 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     return fallback.reversed.join('\n');
   }
 
+  /// 跳转/按键守卫用的用户上下文：当前任务输入 + 本会话最近几条用户原话。
+  /// 用户连续追问「作答」「继续」「为什么跳转被拦」时原话里不会再重复点名 App，
+  /// 单用 [_userInstructionText] 会把前文「完成学习通的这个练习」覆盖掉，导致防乱切规则误拦。
+  String get _guardContextText {
+    final parts = <String>[];
+    final seen = <String>{};
+    for (final t in _userTaskInputs) {
+      final s = t.trim();
+      if (s.isNotEmpty && seen.add(s)) parts.add(s);
+    }
+    final recent = <String>[];
+    for (final m in session.messages.reversed) {
+      if (m.role != 'user' || m.content.startsWith('〔')) continue;
+      final s = m.content.trim();
+      if (s.isEmpty || seen.contains(s) || recent.contains(s)) continue;
+      recent.add(s);
+      if (recent.length >= 6) break;
+    }
+    parts.addAll(recent.reversed);
+    return parts.join('\n');
+  }
+
   bool _selfRequestedByUser(String userText) =>
       userText.contains('Lumo') || userText.contains('本应用');
 
@@ -181,14 +214,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final q = appQuery.trim();
     if (q.isEmpty) return null;
     await _refreshForegroundAppCache();
-    final userText = _userInstructionText.toLowerCase();
+    final ctxText = _guardContextText;
+    final userText = ctxText.toLowerCase();
     final userMentionChaoxing = userText.contains('学习通') ||
         userText.contains('超星') ||
         userText.contains('chaoxing');
     final queryIsChaoxing = q.contains('学习通') ||
         q.contains('超星') ||
         q.toLowerCase().contains('chaoxing');
-    if (queryIsChaoxing && !userMentionChaoxing) {
+    // 刚在学习通里或刚从学习通回到 Lumo（最近外部应用就是它）：允许切回继续做，不算乱跳
+    final justUsedChaoxing = _fgLastExternalPkg == 'com.chaoxing.mobile' ||
+        _fgRecentExternalPkgs.contains('com.chaoxing.mobile');
+    if (queryIsChaoxing && !userMentionChaoxing && !justUsedChaoxing) {
       final goLast = _fgLastExternalPkg.isNotEmpty
           ? '若用户指的是「发截图给他那个 / 刚才那个 App」，请执行 open "$_fgLastExternalPkg"（${_fgLastExternalLabel.isEmpty ? _fgLastExternalPkg : _fgLastExternalLabel}）。'
           : '请先查看用户指定的应用或根据图片作答。';
@@ -206,11 +243,27 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final r = await PhoneControl.resolveApp(q, allowSelf: true);
     if (r['ok'] != true) {
       if (r['ambiguous'] == true) {
+        final cands = (r['candidates'] is List)
+            ? (r['candidates'] as List)
+                .whereType<Map>()
+                .map((e) {
+                  final lb = (e['label'] ?? '').toString();
+                  final pk = (e['package'] ?? '').toString();
+                  return lb.isEmpty ? pk : '$lb（$pk）';
+                })
+                .where((s) => s.isNotEmpty)
+                .take(6)
+                .toList()
+            : const <String>[];
+        final candHint = cands.isEmpty ? '' : '候选：${cands.join('、')}。';
         return jsonEncode({
           'ok': false,
           'code': 'E07',
           'blockedSwitch': true,
-          'error': (r['error'] ?? '匹配到多个应用，请写完整应用名或包名').toString(),
+          'ambiguous': true,
+          'error': '「$q」匹配到多个应用。$candHint'
+              '不要反问用户：请从候选中挑最贴近用户说法的那个，直接 open "候选的应用名或包名" 继续；'
+              '只有候选都和用户说的对不上时才 done 让用户确认。',
         });
       }
       return null; // 未找到应用交给原生 openApp 返回标准错误
@@ -220,11 +273,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final reason = evaluateAppJump(
       targetPkg: pkg,
       targetLabel: label,
-      userText: _userInstructionText,
+      userText: ctxText,
       recentExternalPkgs: _fgRecentExternalPkgs,
       lastExternalPkg: _fgLastExternalPkg,
       lastExternalLabel: _fgLastExternalLabel,
-      selfRequestedByUser: _selfRequestedByUser(_userInstructionText),
+      selfRequestedByUser: _selfRequestedByUser(ctxText),
     );
     if (reason == null) return null;
     return jsonEncode({
@@ -246,7 +299,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (name == 'phone_global') {
       final action = (args['action'] ?? '').toString();
       final reason =
-          evaluateGlobalKey(keyName: action, userText: _userInstructionText);
+          evaluateGlobalKey(keyName: action, userText: _guardContextText);
       if (reason != null) {
         return jsonEncode(
             {'ok': false, 'code': 'E07', 'blockedSwitch': true, 'error': reason});
@@ -257,7 +310,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   /// Skydive DSL 动作级守卫：拦截擅自 open 无关 App（尤其学习通）、全局 HOME/最近任务、自身聊天页盲触
   Future<Map<String, dynamic>?> _guardDslAction(DslAction a) async {
-    final userText = _userInstructionText;
+    final userText = _guardContextText;
     if (a.verb == 'open') {
       final err = await _guardOpenAppErrorJson((a.text ?? '').toString());
       if (err == null) return null;
@@ -275,9 +328,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (const {'tap', 'press', 'swipe', 'type'}.contains(a.verb) &&
         _lastDslSnapshotPkg == 'com.pocketagent.pocket_agent' &&
         !_selfRequestedByUser(userText)) {
-      final imgHint = _taskUserHasImages
-          ? '用户本条任务附带了截图/图片，请直接仔细看图理解题目并用 done 给出答案，不要去打开学习通或其他 App！'
-          : '';
+      final namedApp = detectExplicitAppMention(userText);
+      final imgHint = namedApp != null
+          ? '用户已点名应用「$namedApp」：要操作它请用 open "$namedApp" 打开后再操作，不要点 Lumo 本机界面。'
+          : _taskUserHasImages
+              ? '用户本条任务附带了截图/图片，请直接看图（纯文本模型看回执里的 OCR 文字）理解题目并用 done 给出答案，不要去打开学习通或其他 App！'
+              : '';
       return {
         'code': 'E07',
         'blockedSelfUi': true,
@@ -465,7 +521,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
 
     // Skydive DSL v2 模式：模型只输出 DSL 动作，本机 DSL 执行器负责校验与执行
-    if (store.skydiveDslMode && !channel.isWorkBuddyUi) {
+    // （预设为 chat / 伙伴 这类「不调用工具」的纯聊天模式时不走 DSL）
+    if (store.skydiveDslMode &&
+        !channel.isWorkBuddyUi &&
+        presetUsesTools(session.preset)) {
       return _runDslAgent(channel);
     }
 
@@ -498,7 +557,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         final preferCopy = await WbConfig.preferCopy();
         final client = WorkBuddyUiClient(onLog: (line) {
           if (!mounted || _cancel) return;
-          wbMsg.reasoning = '${wbMsg.reasoning ?? ''}$line\n';
+          wbMsg.reasoning = '${wbMsg.reasoning}$line\n';
           _syncTaskProgress('WorkBuddy：$line');
         });
         WorkBuddyResult wbRes;
@@ -516,7 +575,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
         if (wbRes.ok && !_cancel && wbRes.reply.trim().isNotEmpty) {
           wbMsg.content = wbRes.reply.trim();
-          final r = wbMsg.reasoning ?? '';
+          final r = wbMsg.reasoning;
           wbMsg.reasoning =
               '$r（用时 ${(wbRes.elapsedMs / 1000).toStringAsFixed(1)}s · 全文方式：${wbRes.viaCopy ? "剪贴板复制" : "节点读取"}）';
           wbMsg.streaming = false;
@@ -587,7 +646,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         setState(() {});
         _scrollToEnd();
 
-        final apiMessages = await _buildApiMessages();
+        final apiMessages = await _buildApiMessages(
+          includeImages: store.modelSeesImages(channel.model),
+        );
         var acc = '';
         var accReason = '';
         List<ToolCallInfo>? calls;
@@ -599,7 +660,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               channel: channel,
               model: channel.model,
               messages: apiMessages,
-              tools: builtinTools,
+              tools: presetUsesTools(session.preset)
+                  ? builtinTools
+                  : const <Map<String, dynamic>>[],
               reasoningEffort: store.thinkingEffort,
             )) {
               if (_cancel || _steerInterrupt) break;
@@ -966,6 +1029,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<String> _askApproval(ToolCallInfo call) async {
     _lastDenialReason = '';
+    final policy = store.policyFor(session);
+    // 「仅可查看」档：只放行纯本地只读工具，任何会改手机/外部状态的动作直接拒绝
+    if (policy.isReadOnly) {
+      if (isReadOnlyTool(call.name)) return 'allow';
+      _lastDenialReason =
+          '当前对话权限为「仅可查看」，不允许执行 ${call.name}（可在对话首页「这次对话的权限」里调整）';
+      _snack('当前对话为「仅可查看」：已拒绝 ${call.name}');
+      return 'deny';
+    }
     // 本地非操作类工具直接放行（技能工具内部步骤另有 DslExecutor 安全闸）
     if (call.name == 'memory_save' ||
         call.name == 'memory_forget' ||
@@ -1018,10 +1090,26 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         _snack('安全拦截：${dec.reason}');
         return 'deny';
       }
-      if (dec.isAllow) return 'allow';
+      // 新权限策略：按本次对话的权限档 + 手机操控确认策略合成最终动作
+      final isPhoneTool = isPhoneControlTool(call.name);
+      final pdec = policy.decide(
+        level: dec.level,
+        safetyAllowed: dec.isAllow,
+        isPhone: isPhoneTool,
+        readOnlyAction: isReadOnlyTool(call.name),
+      );
+      if (pdec == decisionDeny) {
+        _lastDenialReason =
+            '当前对话权限为「仅可查看」，不允许执行 ${call.name}（可在对话首页「这次对话的权限」里调整）';
+        _snack('当前对话为「仅可查看」：已拒绝 ${call.name}');
+        return 'deny';
+      }
+      if (pdec == decisionAllow) return 'allow';
       if (dec.level != 'L3' && _turnAllowedKeys.contains(call.name)) {
         return 'allow';
       }
+      final allowTurnOrAlways =
+          policy.canAllowForTurn(level: dec.level, isPhone: isPhoneTool);
       final compactArgs = call.arguments.length > 180
           ? '${call.arguments.substring(0, 180)}…'
           : call.arguments;
@@ -1034,12 +1122,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         lines: [
           '工具：$what',
           '风险：${dec.reason}',
+          '本次对话权限：${permTitle(store.effectivePermissionMode(session))}',
           if (pkg.isNotEmpty) '所在应用：$pkg',
         ],
         notifyBody: '$what · ${dec.reason}',
         safetyLevel: dec.level,
-        allowTurn: dec.level != 'L3',
-        allowAlways: dec.level != 'L3',
+        allowTurn: allowTurnOrAlways,
+        allowAlways: allowTurnOrAlways,
       );
       if (choice == 'turn') {
         _turnAllowedKeys.add(call.name);
@@ -1179,7 +1268,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         overlay: store.floatingOverlayEnabled,
       );
     } else if (store.floatingOverlayEnabled) {
-      await PhoneControl.showTaskOverlay(text, paused: false);
+      await PhoneControl.showTaskOverlay(text, paused: false, token: _taskToken);
     }
   }
 
@@ -1241,6 +1330,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (!_cancel && store.watchAutoSync) {
       String? watchText;
       for (final m in session.messages.reversed) {
+        if (m.role == 'user') break;
         if (m.role == 'assistant' && m.content.trim().isNotEmpty) {
           watchText = skydiveDoneAnswerText(m.content) ?? m.content.trim();
           break;
@@ -1338,12 +1428,31 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  /// DSL 权限策略：把本次对话的权限档 + 手机操控确认策略合成为 allow / ask / deny
+  String? _dslPolicyDecide(String verb, bool isPhone, bool readOnlyAction,
+      String level, bool safetyAllowed) {
+    final policy = store.policyFor(session);
+    // 没有设置会话级覆盖且为默认档位时，沿用安全引擎原判定（含旧「始终允许工具」语义）
+    if (session.permissionMode.isEmpty &&
+        policy.mode == permWorkspace &&
+        policy.phoneConfirm == phoneConfirmSensitive) {
+      return null;
+    }
+    return policy.decide(
+      level: level,
+      safetyAllowed: safetyAllowed,
+      isPhone: isPhone,
+      readOnlyAction: readOnlyAction,
+    );
+  }
+
   DslExecutor _buildDslExecutor(
       {String progressPrefix = '',
       bool Function()? extraStop,
       bool includeSkillCallback = true}) {
     return DslExecutor(
       autoApproveAll: store.autoApproveAllTools,
+      policyDecide: _dslPolicyDecide,
       confirm: _confirmDslAction,
       ask: _askDslQuestion,
       addMemory: (t) => store.addMemory(t),
@@ -1394,6 +1503,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final budget = Stopwatch()..start();
     final inner = DslExecutor(
       autoApproveAll: store.autoApproveAllTools,
+      policyDecide: _dslPolicyDecide,
       confirm: _confirmDslAction,
       ask: _askDslQuestion,
       addMemory: (t) => store.addMemory(t),
@@ -1461,14 +1571,25 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   String _systemPrompt() {
     final now = DateTime.now();
+    final nowStr =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    // 预设为 chat / 伙伴：不挂工具、不操作手机，用精简的纯聊天提示词
+    if (!presetUsesTools(session.preset)) {
+      return '你是运行在用户手机上的 Lumo。当前时间：$nowStr。'
+          '回答用简体中文，简洁、自然。'
+          '本次对话预设为「${presetTitle(session.preset)}」：不调用任何工具、不查看也不操作手机，直接回答。'
+          '${presetPromptAddon(session.preset) ?? ''}'
+          '${store.memoryPromptBlock()}';
+    }
     return '你是运行在用户手机上的Lumo「Lumo」。'
-        '当前时间：${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
-        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}。'
+        '当前时间：$nowStr。'
         '回答用简体中文，简洁、直接、可执行；需要算数或查时间时调用工具，不要凭空编造。'
         '涉及代码时用 Markdown 代码块。'
         '需要操作手机（看屏幕、点击、滑动、输入文字、返回/回桌面、打开应用）时，调用 phone_* 工具：'
         '先 phone_screen 看当前屏幕上的文字和坐标，再用 phone_tap / phone_tap_text / phone_input / phone_swipe / phone_global / phone_open_app 操作，'
         '每次操作后再 phone_screen 确认结果；只做用户要求的事，遇到支付、删除、发送消息等敏感操作要先向用户说明并等待确认。'
+        '【打开应用直接做】用户说「打开 / 启动 / 进入 / 切换到 XX」就是明确点名：立刻调用 phone_open_app（app 填用户说的名字，可用简称/别名/包名）去试，严禁先反问用户「要打开哪个」「是不是 XX」「要不要打开」。返回找不到或匹配到多个应用时，自己换名称/包名，或按返回的候选列表挑最贴近用户说法的那个继续 phone_open_app（最多试 4 次），只有全部尝试都失败才向用户说明。'
         '【防乱切应用铁律】未经用户明确点名要求，严禁用 phone_open_app 打开其他无关 App（尤其不要因为用户说「完成练习/做题/答题」或发了练习截图就自行跳到学习通！用户发截图让你做题时直接看图给出答案），也不要随意用 phone_global 执行 home 回桌面或 recents 最近任务。若用户说「去发截图给他那个 / 刚才那个应用」，才切回用户之前所在的那个应用。'
         '手机上的 NetPen 手机版（代理分流工具）已装好 netpen_* 插件工具：查本机分流用 netpen_status，开关本机分流用 netpen_vpn，改域名分流规则用 netpen_rules，设置被接管的应用用 netpen_app；'
         '管理已配对电脑上的 NetPen 用 netpen_remote_status / netpen_remote_service / netpen_remote_upstream / netpen_remote_rules / netpen_remote_log（netpen_remote_service 的 stop / netfix / uninstall 必须先经用户同意）。'
@@ -1476,8 +1597,30 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         '【记忆规则】下方【长期记忆】是你跨对话记住的信息，请遵循。当用户说「记住……」「以后都……」「忘掉……」，或你总结出稳定有用的用户偏好、环境事实、操作经验教训时，主动调用 memory_save 保存（一句话，简洁明确）或 memory_forget 删除；不要重复保存已有条目，不要保存密码或 API 密钥。'
         '【斗地主】如果用户让你打欢乐斗地主，出牌思路和叫/抢地主判断优先调用 doudizhu_hint 工具获取本地牌理建议（保炸弹、不拆顺、农民配合、防报单），再结合屏幕坐标操作，不要乱点加倍/超级加倍/明牌。'
         '【外脑协作】已接入 ask_workbuddy 工具（手机上的 WorkBuddy App，界面驱动无需 API Key）：【仅当用户明确要求时才调用】只有当用户明确说「问 WorkBuddy」「让 WorkBuddy 思考/回答」「调用 ask_workbuddy」「用外脑」时才调用它（参数 question 写清问题与期望格式）；严禁因为觉得问题复杂或要深度思考就自行调用它（避免界面切到 WorkBuddy 来回跳）。它会短暂切到 WorkBuddy 界面再自动切回调用前的前台应用。'
+        '${presetPromptAddon(session.preset) ?? ''}'
         '${store.skillsPromptBlock()}'
         '${store.memoryPromptBlock()}';
+  }
+
+  // 本机 OCR 文字回执缓存：同一张截图/附图只识别一次（key = 路径|偏移）
+  final Map<String, String> _ocrReceiptCache = <String, String>{};
+
+  /// 给不支持图片输入的纯文本模型生成「截图文字回执」（ML Kit 中文+拉丁 OCR）。
+  /// [ox]/[oy] 为裁剪截图的屏幕偏移。失败/超时返回可读的错误提示，不会阻塞任务。
+  Future<String> _ocrReceiptFor(String path, {int ox = 0, int oy = 0}) async {
+    final key = '$path|$ox|$oy';
+    final hit = _ocrReceiptCache[key];
+    if (hit != null) return hit;
+    String out;
+    try {
+      final raw = await PhoneControl.ocrImage(path);
+      out = formatOcrReceipt(raw, ox: ox, oy: oy);
+    } catch (e) {
+      out = '〔OCR 不可用〕$e（当前模型不支持图片输入，看不到截图内容）';
+    }
+    if (_ocrReceiptCache.length > 60) _ocrReceiptCache.clear();
+    _ocrReceiptCache[key] = out;
+    return out;
   }
 
   Future<List<Map<String, dynamic>>> _buildApiMessages({
@@ -1523,7 +1666,21 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             m.images.isNotEmpty &&
             (keepLastImageMsgs <= 0 || keepIdx.contains(i));
         if (!useImages) {
-          out.add({'role': 'user', 'content': m.content});
+          var content = m.content;
+          // 纯文本模型（不支持图片输入）的普通对话：把用户附图做本机 OCR 附在文字后面，
+          // 否则模型只能看到「用户发了图片」却完全不知道题目内容。DSL 模式由系统提示词统一附带 OCR。
+          if (!includeImages &&
+              dslKeepRecentMsgs == 0 &&
+              m.images.isNotEmpty &&
+              !m.content.startsWith('〔') &&
+              !m.content.contains('〔本机 OCR')) {
+            final ocrBlocks = <String>[];
+            for (final p in m.images) {
+              ocrBlocks.add(await _ocrReceiptFor(p));
+            }
+            content = '${m.content.trim()}\n${ocrBlocks.join('\n')}';
+          }
+          out.add({'role': 'user', 'content': content});
         } else {
           final parts = <Map<String, dynamic>>[];
           if (m.content.trim().isNotEmpty) {
@@ -1623,13 +1780,28 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   String? _tryConvertDsml(String raw) => tryConvertDsmlScript(raw);
 
   /// DSL 模式的 system prompt：规则 + 当前 UI 快照（seq / hash / @nX 节点表）
-  String _dslSystemPrompt(UiSnapshot snap) {
+  /// [attachmentOcr]：纯文本模型时，用户附图的本机 OCR 文字（见 _runDslLoop），会附在提示词里。
+  String _dslSystemPrompt(UiSnapshot snap, {String attachmentOcr = ''}) {
     final now = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     final hasImgNow = _taskUserHasImages ||
         session.messages.any((m) =>
             m.role == 'user' && !m.content.startsWith('〔') && m.images.isNotEmpty);
     final ansIntent = hasImgNow || _looksLikeAnswerQuestion(_userInstructionText);
+    // 用户明确点名的 App：优先看最新指令；只有最新一句是「作答/继续/做完」这类短跟进时，
+    // 才沿用本会话最近原话里的点名（避免把很久以前提过的 App 当成本轮目标）。
+    var namedApp = detectExplicitAppMention(_userInstructionText);
+    if (namedApp == null) {
+      final cur = _userInstructionText.trim();
+      final isFollowUp = cur.length <= 12 ||
+          RegExp(r'(作答|继续|接着|做完|继续做|开始做|做吧|好的|来吧)').hasMatch(cur);
+      if (isFollowUp) {
+        namedApp = detectExplicitAppMention(_guardContextText) ??
+            extractOpenRequestApp(_guardContextText);
+      }
+    }
+    // 用户说「打开 XX」时，哪怕 XX 不在强别名表里（如「打开设置」「打开WPS」「打开高德」），也算明确点名
+    namedApp ??= extractOpenRequestApp(_userInstructionText);
     final lastExtHint = _fgLastExternalPkg.isNotEmpty
         ? '用户切到Lumo之前正在使用的外部应用是：${_fgLastExternalLabel.isEmpty ? _fgLastExternalPkg : _fgLastExternalLabel}（包名 ${_fgLastExternalPkg}）。'
             '如果用户说的「发截图给他那个 / 刚才那个 / 原来那个 App」是指它，请执行 open "${_fgLastExternalPkg}"。'
@@ -1637,10 +1809,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final selfFrontBlock = snap.pkg == 'com.pocketagent.pocket_agent'
         ? '【当前前台是Lumo自身页面（包名 com.pocketagent.pocket_agent）】这通常是因为用户刚在这里发给了你题目/练习截图或指令，或正在查看你的回答。\n'
             '【本页铁律】严禁 tap / press / type / swipe 本机聊天页面（防误触停止按钮与输入框；本机界面的坐标动作已被保护性拦截，不要反复重试）。\n'
-            '${ansIntent ? '【直接作答优先·严禁乱切 App】用户是在Lumo里给你发题/发截图（或给了一段练习文字）让你完成练习：请直接看懂用户消息里的图片与文字内容，直接作答并用 done "完整答案与简要解析" 收尾汇报！除非用户明确点名了要去哪个 App 操作，否则严禁打开学习通或任何其他 App！\n' : ''}'
-            '只有当用户明确点名了目标 App（如「打开微信」「去学习通」「去豆包」）时，才用 open 打开那个用户明确指定的应用。严禁把「练习 / 作业 / 答题」自动联想成打开学习通！$lastExtHint\n'
+            '${namedApp != null ? '【用户已点名 App「$namedApp」】用户明确点名了「$namedApp」：只要任务需要看/操作「$namedApp」里的内容（例如练习在「$namedApp」里、或用户说「完成$namedApp的练习/作答/继续」），立刻用 open "$namedApp" 打开它，切过去后按快照、截图（或 OCR 文字）继续操作；不要停在 Lumo 里反复说看不到屏幕或做不到，也不要被「直接作答优先」规则挡住。只有任务纯靠文字/图片就能直接回答时才直接 done。\n' : (ansIntent ? '【直接作答优先·严禁乱切 App】用户是在Lumo里给你发题/发截图（或给了一段练习文字）让你完成练习：请直接看懂用户消息里的图片与文字内容（看不到图片时看系统附带的 OCR 文字），直接作答并用 done "完整答案与简要解析" 收尾汇报！除非用户明确点名了要去哪个 App 操作，否则严禁打开学习通或任何其他 App！\n' : '')}'
+            '只有当用户明确点名了目标 App（如「打开微信」「去学习通」「去豆包」）时，才用 open 打开那个用户明确指定的应用。用户说「打开/启动/进入 XX」时直接 open "XX" 去试，不要反问。严禁把「练习 / 作业 / 答题」自动联想成打开学习通！$lastExtHint\n'
         : '【当前前台包名】${snap.pkg}（当前已是非Lumo的应用页面，请优先在当前应用内完成任务，不要无故 open 跳到其他无关 App）。\n';
     return '$selfFrontBlock'
+        '${attachmentOcr.isNotEmpty ? attachmentOcr : ''}'
         '【纯 DSL 无标签铁律】严禁输出 DSML、XML 标签或任何 < > 尖括号包裹的调用标签，只输出干净的 DSL 动词文本（直接写 open / shot / tap @nX / done）。\n'
         '你是运行在用户手机上的Lumo「Lumo」，本次通过 Skydive DSL v2 操作手机。'
         '当前时间：${now.year}-${two(now.month)}-${two(now.day)} ${two(now.hour)}:${two(now.minute)}。\n'
@@ -1657,7 +1830,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         '先 shot 单独发一批，下一轮看着截图用坐标操作：tap (x,y) / swipe (x1,y1) -> (x2,y2)（坐标必须在 full_w×full_h 之内，横屏时 full_w>full_h）。'
         '牌桌类游戏可以先全屏 shot 看整体，再用 shot rect=(x1,y1,x2,y2) 裁一块（手牌、牌桌中央、倍数/剩余牌等小字）看得更清楚。'
         '如果回执里出现 "reused":true，表示距上次截图不到 0.7 秒且区域相同、复用了刚拍的图（隔几秒的正常操作后 shot 都会拍新图）。'
-        '如果上一条回执提示「当前模型不支持图片输入」，说明你看不到截图，只能拿到路径和尺寸，请直接 done 说明。\n'
+        '- wait 毫秒：等待指定毫秒数，范围 0~5000（例如 wait 1500 表示等 1.5 秒，wait 800 表示 0.8 秒）。\n'
+        '- 如果回执里出现「〔本机 OCR 文字…〕」：说明当前模型不能直接看图，系统已把截图/图片里的文字按行识别出来，每行前面 (x,y) 是该行文字中心点在屏幕上的大致坐标。'
+        '请按 OCR 文字理解屏幕内容：要点击某行文字/按钮可直接 tap (x,y)；答题时按 OCR 文字作答，个别字识别有误按上下文纠正；不要因为「看不到图片」就放弃、让用户手打题目或直接 done 说看不到。\n'
+        '- 如果回执写「〔OCR 未识别到文字〕/〔OCR 不可用〕」：说明这张图里读不出文字，可换个方式（如看无障碍快照 @nX、或 done 说明需要用户协助）；不要重复对同一张图无限 shot。\n'
         '【实时游戏 / 限时回合操作要点】（欢乐斗地主新手场出牌倒计时只有 10 秒，拖 2 个回合没出手就会被系统强制托管接管）\n'
         '【防超时铁律】轮到鲨鱼出牌时：如果上一条回执（shot 或 ddz 自带的新图）已经看清手牌和要压的牌，**直接发一条 ddz 出手**，不要先 shot 再 ddz 白白多花一轮！ddz 的回执里已经自动附带了执行后的最新截图，**不要再单独发 shot 去确认同一次出牌**。桌面弹窗除外，其他时刻绝不单发重复 shot。\n'
         '1. 极速决策（用 ddz 本地牌理引擎出牌和叫地主，不再用「提示」按钮）：你负责从最新截图认清手牌、桌上刚出的牌、角色和剩牌数填进 ddz 参数，本地引擎负责专业出牌思路（保炸弹王炸、不拆整顺、农民不顶队友大牌、防地主报单）并自动点完牌、点出牌按钮、回传新截图。严禁点「提示」按钮，严禁自己拍脑袋选牌。严禁逐张罗列思考过程，直接输出 DSL。\n'
@@ -1699,7 +1875,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         '- skill "技能名|key=value"：本地直接回放已保存的技能宏（一整段固定流程本机连续跑完并返回步骤结果和最后截图，零模型往返；单独成批发，参数用 | 分隔写在英文双引号内；无参数就写 skill "技能名"）。\n'
         '- 用户中途发来的「〔用户插话〕...」消息优先级最高：如果任务方向冲突以插话要求为准，立刻调整下一步 DSL，不要机械继续做插话前的事；E11 回执若因插话中断，也优先看用户最新消息。\n'
         '- 各动词允许的修饰符：tap→ttl/at/hash/expect/retry；press→dur/ttl/at/hash；swipe→dur/ttl/at/hash；type→ttl/at/hash/then；key→ttl；scroll→dir/step/ttl/at/hash；open→ttl；wait→无；ask→ttl；shot→ttl/rect；remember→无；ddz→ttl（参数串整体写在双引号里）。expect 只有 tap 支持，不要给 open/swipe 等加 expect；shot 不带选择器或文本（只写 shot / shot ttl=2000 / shot rect=(100,300,980,900)）。\n'
-        '- open "应用名称或包名"：打开指定应用（如 open "微信"）。【仅限用户明确点名要求打开/切换到该应用时使用】严禁因为看到「练习/答题/学习」就擅自打开学习通或其他用户没要求的 App；用户给了题目截图时优先直接看图作答 done。\n'
+        '- open "应用名称或包名"：打开指定应用（如 open "微信"）。【用户要求「打开/启动/进入/切换到某应用」时立刻执行】直接把用户说的名字填进 open 去试（中文名、简称、英文名、包名都行）；回执说找不到/匹配到多个/被拦，就自己换下一个名称或包名继续 open（最多试 4 次；匹配到多个时从回执候选里选最贴近用户说法的一个，用候选 label 或包名再 open）；**严禁在还没试过 open 之前就反问用户「你要打开哪个软件」「是 XX 吗」「要不要帮你打开 XX」——先做再说，只有全部尝试都失败（或真的没有候选）时才在 done 里说明并让用户确认**。仍严禁因为看到「练习/答题/学习」就擅自打开学习通或其他用户没提的 App；用户给了题目截图时优先直接看图作答 done。\n'
         '- 例子：\n'
         '  tap @n12 ttl=900 at=${snap.seq} hash="${snap.hash}" expect="搜索页"\n'
         '  type "猫咪" ttl=900 then=ENTER\n'
@@ -1845,8 +2021,26 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             }
           }
         }
+        // 纯文本模型：把用户附带的最新截图/图片做本机 OCR，作为文字塞进系统提示
+        // （即使那条附图消息已滑出最近 20 条消息窗口，模型也能持续看到题目/画面文字，而不是只会说「看不到截图」）
+        var attachOcr = '';
+        if (!canSeeImages) {
+          for (final m in session.messages.reversed) {
+            if (m.role == 'user' &&
+                m.images.isNotEmpty &&
+                !m.content.startsWith('〔')) {
+              final blocks = <String>[];
+              for (final p in m.images) {
+                blocks.add(await _ocrReceiptFor(p));
+              }
+              attachOcr =
+                  '【用户附带了截图/图片；当前模型不能直接看图，下面是系统用本机 OCR 识别出的图片文字，请据此理解图片内容】\n${blocks.join('\n')}\n\n';
+              break;
+            }
+          }
+        }
         final apiMessages = await _buildApiMessages(
-          system: _dslSystemPrompt(snap),
+          system: _dslSystemPrompt(snap, attachmentOcr: attachOcr),
           includeImages: canSeeImages,
           keepLastImageMsgs: 1,
           dslKeepRecentMsgs: 20,
@@ -1898,7 +2092,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               store.markModelNoVision(channel.model);
               assistant.streaming = false;
               assistant.content =
-                  '（模型「${channel.model}」不接受图片输入，已自动改成纯文字回执重试；截图仍保存在本地）';
+                  '（模型「${channel.model}」不接受图片输入，已自动改用本机 OCR 文字回执重试；截图仍保存在本地）';
               store.touch(session);
               setState(() {});
               _scrollToEnd();
@@ -2068,9 +2262,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             final geo = (ox != 0 || oy != 0)
                 ? '裁剪图 ${d['w']}×${d['h']}，图左上角在屏幕 ($ox,$oy)：屏幕坐标 = 图上坐标 + ($ox,$oy)'
                 : '全屏图 ${d['w']}×${d['h']}，图上像素与屏幕坐标 1:1';
-            receiptText += sees
-                ? '\n（已附上本次截图${reused ? '（复用，屏幕未变化）' : ''}：$geo）'
-                : '\n（注意：当前模型「${channel.model}」不支持图片输入，你看不到截图，只有路径和尺寸）';
+            if (sees) {
+              receiptText += '\n（已附上本次截图${reused ? '（复用，屏幕未变化）' : ''}：$geo）';
+            } else {
+              // 纯文本模型看不到图：改附本机 OCR 文字（每行带屏幕坐标，可直接 tap (x,y)），
+              // 而不是只丢一句「你看不到截图」让模型放弃。
+              final ocr = await _ocrReceiptFor(shotPaths.last, ox: ox, oy: oy);
+              receiptText +=
+                  '\n（当前模型「${channel.model}」不能直接看图；截图${reused ? '（复用，屏幕未变化）' : ''}：$geo。以下为本机 OCR 文字回执）\n$ocr';
+            }
           }
           if (res.finished) {
             // done 收尾：最终答复由上面的 assistant 消息（界面解包 done 引号文本）直接呈现，
@@ -2252,6 +2452,34 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         ),
         body: Column(
           children: [
+            // 对话进行中也能随时改「这次对话的预设 / 权限」（首页空状态里还有 Agent 选择 chip）
+            if (session.messages.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
+                child: Row(
+                  children: [
+                    _homeChip(
+                      icon: presetIcons[session.preset] ?? Icons.tune_rounded,
+                      label: presetTitle(session.preset),
+                      onTap: () async {
+                        final changed =
+                            await showConversationPresetSheet(context, store, session);
+                        if (changed && mounted) setState(() {});
+                      },
+                    ),
+                    _homeChip(
+                      icon: permIcons[store.effectivePermissionMode(session)] ??
+                          Icons.shield_outlined,
+                      label: permTitle(store.effectivePermissionMode(session)),
+                      onTap: () async {
+                        final changed =
+                            await showConversationPermissionSheet(context, store, session);
+                        if (changed && mounted) setState(() {});
+                      },
+                    ),
+                  ],
+                ),
+              ),
             Expanded(
               child: session.messages.isEmpty ? _emptyState() : _messageList(),
             ),
@@ -2330,6 +2558,42 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     );
   }
 
+  /// 首页下拉 chip（Agent / 预设 / 权限）：「图标 文案 ⌄」
+  Widget _homeChip({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+            const SizedBox(width: 5),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 140),
+              child: Text(
+                label,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            Icon(Icons.expand_more_rounded, size: 16, color: scheme.onSurfaceVariant),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _emptyState() {
     final scheme = Theme.of(context).colorScheme;
     final quick = <(IconData, String)>[
@@ -2382,7 +2646,54 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             ),
           ),
         ),
-        const SizedBox(height: 28),
+        const SizedBox(height: 10),
+        // 对话首页三个下拉 chip：选择 Agent（模型渠道） / 这次对话的预设 / 这次对话的权限
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 6,
+          runSpacing: 2,
+          children: [
+            _homeChip(
+              icon: Icons.smart_toy_outlined,
+              label: store.currentChannel == null
+                  ? '选择 Agent'
+                  : (store.currentChannel!.name.isNotEmpty
+                      ? store.currentChannel!.name
+                      : store.currentChannel!.model),
+              onTap: () async {
+                final changed = await showAgentSheet(context, store);
+                if (changed && mounted) setState(() {});
+              },
+            ),
+            _homeChip(
+              icon: presetIcons[session.preset] ?? Icons.tune_rounded,
+              label: presetTitle(session.preset),
+              onTap: () async {
+                final changed =
+                    await showConversationPresetSheet(context, store, session);
+                if (changed && mounted) {
+                  setState(() {});
+                  _snack('本次对话预设：${presetTitle(session.preset)}'
+                      '${presetUsesTools(session.preset) ? '' : '（不调用工具）'}');
+                }
+              },
+            ),
+            _homeChip(
+              icon: permIcons[store.effectivePermissionMode(session)] ??
+                  Icons.shield_outlined,
+              label: permTitle(store.effectivePermissionMode(session)),
+              onTap: () async {
+                final changed =
+                    await showConversationPermissionSheet(context, store, session);
+                if (changed && mounted) {
+                  setState(() {});
+                  _snack('本次对话权限：${permTitle(store.effectivePermissionMode(session))}');
+                }
+              },
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
         for (final (icon, text) in quick)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
@@ -2703,13 +3014,21 @@ class _MessageActions extends StatelessWidget {
   }
 }
 
-class _ModelSheet extends StatelessWidget {
+class _ModelSheet extends StatefulWidget {
   final AppStore store;
   const _ModelSheet({required this.store});
 
   @override
+  State<_ModelSheet> createState() => _ModelSheetState();
+}
+
+class _ModelSheetState extends State<_ModelSheet> {
+  @override
   Widget build(BuildContext context) {
+    final store = widget.store;
     final scheme = Theme.of(context).colorScheme;
+    final current = store.channels.where((c) => c.id == store.currentChannelId);
+    final curModel = current.isEmpty ? '' : current.first.model;
     return Container(
       margin: const EdgeInsets.all(12),
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
@@ -2769,6 +3088,24 @@ class _ModelSheet extends StatelessWidget {
                   : null,
               onTap: () => Navigator.of(context).pop(c),
             ),
+          // 手动开关：纯文本模型（看不到图片）走本机 OCR 文字回执，不必等接口报 400 才自动记住
+          if (curModel.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+              secondary: Icon(Icons.image_not_supported_outlined,
+                  size: 20, color: scheme.onSurfaceVariant),
+              title: const Text('该模型看不到图片（用本机 OCR）',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+              subtitle: Text(
+                '纯文本模型：截图/附图先在本机 OCR 成文字和坐标再发给它，不再发送图片',
+                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+              ),
+              value: !store.modelSeesImages(curModel),
+              onChanged: (v) =>
+                  setState(() => store.setModelNoVision(curModel, v)),
+            ),
+          ],
         ],
       ),
     );

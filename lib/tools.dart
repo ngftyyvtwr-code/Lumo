@@ -155,7 +155,7 @@ const List<Map<String, dynamic>> builtinTools = [
     'type': 'function',
     'function': {
       'name': 'phone_open_app',
-      'description': '按应用名称（如「微信」「设置」「计算器」）或包名打开手机上的 App。',
+      'description': '按应用名称（如「微信」「设置」「计算器」，支持简称/别名如「高德」「WPS」）或包名打开手机上的 App。用户要求打开某应用时先直接调用它去试，失败（找不到/多个候选）就换名称或包名重试，不要先反问用户。',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -562,10 +562,7 @@ Future<String> runTool(
     case 'phone_open_app':
       final app = (args['app'] ?? '').toString();
       if (app.trim().isEmpty) return _toolError('app 不能为空');
-      final res = await PhoneControl.call('openApp', {'app': app});
-      // 给新启动的 App 一点时间切到前台，模型紧接着的 phone_screen 才能看到它
-      await Future<void>.delayed(const Duration(milliseconds: 900));
-      return res;
+      return jsonEncode(await PhoneControl.openVerified(app));
     default:
       return '未知工具：$name';
   }

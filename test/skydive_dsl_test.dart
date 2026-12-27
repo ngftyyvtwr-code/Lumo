@@ -49,6 +49,10 @@ void main() {
 
       expect(DslParser.parse(examples[5]).actions.first.text, 'com.example.app');
       expect(DslParser.parse(examples[6]).actions.first.waitMs, 300);
+      // wait 上限放宽到 5000ms：模型常见的 wait 1500 / wait 2000 都能解析（此前报 E01 wait 范围 0~1000 ms）
+      expect(DslParser.parse('wait 1500').actions.first.waitMs, 1500);
+      expect(DslParser.parse('wait 5000').actions.first.waitMs, 5000);
+      expect(DslParser.parse('wait 0').actions.first.waitMs, 0);
       expect(DslParser.parse(examples[7]).actions.first.text, '页面出现敏感操作，是否继续？');
       expect(DslParser.parse(examples[8]).actions.first.text, '已完成搜索并进入结果页');
     });
@@ -167,7 +171,7 @@ void main() {
         'tap @n12 dir=up', // 动词不支持的修饰符
         'tap @n12 ttl=abc', // 非整数
         'key SPACE', // 未知按键
-        'wait 1500', // 超过 1000ms
+        'wait 5001', // 超过 5000ms 上限
         'type "abc', // 未闭合字符串
         r'type "a\q"', // 不支持的转义
         'tap # comment', // 不支持注释

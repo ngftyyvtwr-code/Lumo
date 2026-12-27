@@ -1,0 +1,711 @@
+<template>
+	<div class="page">
+		<div class="topbar">
+			<input type="button" class="switcher" value="{{ reading ? '去控制' : inboxLabel }}" @click="switchView" />
+			<text class="status {{ connected ? 'st-ok' : 'st-off' }}">{{ statusText }}</text>
+		</div>
+		<div class="reader" if="{{reading}}">
+            <text class="subject">{{ subject }}</text>
+            <text class="copy">{{ pageText }}</text>
+            <text class="position">{{ position }}</text>
+            <div class="pager">
+                <input type="button" class="turn" value="上页" @click="prevPage" />
+                <input type="button" class="turn" value="下页" @click="nextPage" />
+                <input type="button" class="history" value="换消息" @click="nextNote" />
+            </div>
+        </div>
+        <div class="controls" if="{{!reading}}">
+        <div class="focus-panel">
+			<text class="focus-label">专注模式 · {{ focusStatus }}</text>
+			<div class="focus-actions">
+				<input type="button" class="focus-btn" value="暂停" @click="pauseFocus" />
+				<input type="button" class="focus-btn" value="继续" @click="resumeFocus" />
+                <input type="button" class="focus-btn focus-btn-primary" value="隐藏光标" @click="tapOp('hide')" />
+			</div>
+		</div>
+
+		<div
+			class="pad"
+			@touchstart="onPadStart"
+			@touchmove="onPadMove"
+			@touchend="onPadEnd"
+			@touchcancel="cancelTouch"
+		>
+			<text class="pad-hint">在这里滑动＝移动手机光标</text>
+			<text class="pad-hint2">轻点＝左键 · 按住＝长按</text>
+		</div>
+
+		<div class="row">
+			<input type="button" class="btn" value="返回" @click="tapOp('back')" />
+			<input type="button" class="btn" value="主页" @click="tapOp('home')" />
+			<input type="button" class="btn" value="最近" @click="tapOp('recents')" />
+			<input type="button" class="btn" value="双击" @click="tapOp('dblclick')" />
+		</div>
+		<div class="row">
+			<input type="button" class="btn btn-primary" value="左键" @click="tapOp('click')" />
+			<input type="button" class="btn" value="长按" @click="tapOp('longpress')" />
+			<input type="button" class="btn" value="▲上滑" @click="tapOp('scrollUp')" />
+			<input type="button" class="btn" value="▼下滑" @click="tapOp('scrollDown')" />
+		</div>
+	</div>
+    </div>
+</template>
+
+<style>
+.page {
+	flex-direction: column;
+	width: 100%;
+	height: 100%;
+	padding-left: 12px;
+	padding-right: 12px;
+	padding-top: 8px;
+	padding-bottom: 12px;
+	background-color: #0b0b12;
+}
+.topbar {
+	height: 52px;
+	flex-direction: row;
+	justify-content: space-between;
+	align-items: center;
+	padding-left: 8px;
+	padding-right: 8px;
+}
+.controls,.reader {
+    flex-direction: column;
+    flex: 1;
+    width: 100%;
+}
+.reader {padding: 10px 12px 0px 12px;}
+.subject {font-size: 26px; color: #8de5c7; height: 46px;}
+.copy {font-size: 32px; color: #ffffff; width: 100%; flex: 1;}
+.position {font-size: 23px; height: 44px; color: #b4bdd3;}
+.pager {flex-direction: row; width: 100%; height: 76px;}
+.turn,.history,.switcher {
+    font-size: 26px; color: #ffffff; background-color: #242937;
+    border-radius: 20px; margin-right: 6px; height: 72px; width: 122px;
+}
+.history {width: 150px; background-color: #195647;}
+.switcher {height: 52px; width: 156px; color: #8de5c7;}
+.title {
+	font-size: 28px;
+	font-weight: bold;
+	color: #ffffff;
+}
+.status {
+	font-size: 22px;
+}
+.st-ok {
+	color: #ffffff;
+}
+.st-off {
+	color: #999999;
+}
+.focus-panel {
+	flex-direction: column;
+	width: 100%;
+	margin-top: 4px;
+	padding: 12px 14px;
+	border-radius: 18px;
+	background-color: #141414;
+	border-width: 1px;
+	border-style: solid;
+	border-color: #444444;
+}
+.focus-label {
+	font-size: 22px;
+	color: #ffffff;
+}
+.focus-actions {
+	flex-direction: row;
+	width: 100%;
+	height: 54px;
+	align-items: center;
+	margin-top: 8px;
+}
+.focus-btn {
+	flex: 1;
+	height: 54px;
+	margin-right: 8px;
+	border-radius: 14px;
+	background-color: #303030;
+	color: #ffffff;
+	font-size: 22px;
+}
+.focus-btn-primary {
+	margin-right: 0;
+	background-color: #ffffff;
+	color: #000000;
+	font-weight: bold;
+}
+.pad {
+	flex: 1;
+	margin-top: 6px;
+	margin-bottom: 8px;
+	border-radius: 28px;
+	background-color: #101010;
+	border-width: 2px;
+	border-style: solid;
+	border-color: #3a3a3a;
+	justify-content: center;
+	align-items: center;
+}
+.pad-hint {
+	font-size: 24px;
+	color: #c7c7c7;
+	text-align: center;
+}
+.pad-hint2 {
+	font-size: 20px;
+	color: #8a8a8a;
+	text-align: center;
+	margin-top: 10px;
+}
+.row {
+	flex-direction: row;
+	height: 88px;
+	margin-top: 8px;
+}
+.btn {
+	flex: 1;
+	height: 88px;
+	margin-left: 6px;
+	margin-right: 6px;
+	border-radius: 20px;
+	background-color: #252525;
+	color: #ffffff;
+	font-size: 26px;
+}
+.btn-primary {
+	background-color: #ffffff;
+	color: #000000;
+	font-weight: bold;
+}
+</style>
+
+<script>
+import interconnect from "@system.interconnect";
+
+export default {
+	private: {
+        reading: true,
+        notes: [],
+        noteIndex: 0,
+        pageIndex: 0,
+        subject: "Lumo 消息",
+        pageText: "暂无消息。收到手机助手回复后，会显示在这里。",
+        position: "等待同步",
+        inboxLabel: "看消息",
+		connected: false,
+		statusText: "连接中…",
+		conn: null,
+		focusRunning: false,
+		focusPaused: false,
+		focusStatus: "检查中…",
+		lastX: 0,
+		lastY: 0,
+		moved: false,
+		lpFired: false,
+		lpTimer: null,
+		flushTimer: null,
+		beatTimer: null,
+		reconnectTimer: null,
+		accX: 0,
+		accY: 0,
+		pending: 0,
+        touching: false,
+        heartbeatMisses: 0,
+        wireMode: 0,
+        wireReport: "-",
+        ackTimer: null,
+        awaiting: "",
+        sid: "",
+        seq: 0,
+        cmdSeq: 0,
+        pendingTap: null,
+        tapTimer: null,
+	},
+    switchView() {
+        this.reading = !this.reading;
+        if (this.reading) {
+            this.inboxLabel = "看消息";
+            this.renderNote();
+            if (this.connected) this.send({op:"focus_status"});
+        }
+    },
+    acceptNote(note) {
+        if (!note || typeof note.id !== "number" || typeof note.body !== "string" || !note.body) return;
+        const items = this.notes.slice();
+        if (items.some(n => n.id === note.id)) return;
+        const newer = !items.length || note.id > items[0].id;
+        const selected = items[this.noteIndex];
+        items.push({id:note.id,title:String(note.title || "Lumo"),body:note.body});
+        items.sort((a,b) => b.id - a.id);
+        this.notes = items.slice(0,5);
+        if (newer) {
+            this.noteIndex = 0;
+            this.pageIndex = 0;
+            if (!this.reading) this.inboxLabel = "新消息";
+        } else if (selected) {
+            this.noteIndex = Math.max(0,this.notes.findIndex(n => n.id === selected.id));
+        }
+        this.renderNote();
+    },
+    renderNote() {
+        const n = this.notes[this.noteIndex];
+        if (!n) return;
+        const chars = Array.from(n.body.replace(/\s+/g," ").trim());
+        const pages = Math.max(1,Math.ceil(chars.length / 48));
+        this.pageIndex = Math.min(pages-1, Math.max(0,this.pageIndex));
+        const start = this.pageIndex * 48;
+        this.pageText = chars.slice(start,start+48).join("");
+        this.subject = Array.from(n.title).slice(0,12).join("");
+        this.position = "消息 " + (this.noteIndex+1) + "/" + this.notes.length + "     第 " + (this.pageIndex+1) + "/" + pages + " 页";
+    },
+    prevPage() { this.pageIndex--; this.renderNote(); },
+    nextPage() { this.pageIndex++; this.renderNote(); },
+    nextNote() {
+        if (!this.notes.length) return;
+        this.noteIndex = (this.noteIndex+1)%this.notes.length;
+        this.pageIndex=0;
+        this.renderNote();
+    },
+    onReady() {
+		if (!this.conn) this.setup();
+	},
+    onHide() {
+        this.teardown();
+    },
+	onShow() {
+		if (this.conn) {
+			this.refreshState();
+		} else {
+			this.setup();
+		}
+	},
+	onDestroy() {
+		this.teardown();
+	},
+
+	setup() {
+		this.teardown();
+		if (!this.sid) {
+			this.sid = "w" + String(Date.now()) + "-" + String(Math.floor(Math.random() * 1000000));
+		}
+		try {
+			this.conn = interconnect.instance();
+		} catch (e) {
+			this.conn = null;
+			this.connected = false;
+			this.statusText = "互联不可用";
+			return;
+		}
+		const c = this.conn;
+		c.onopen = () => {
+            if (this.conn !== c) return;
+            this.connected = false;
+            this.heartbeatMisses = 0;
+            this.statusText = "等待手机";
+            this.send({ op: "focus_status" });
+		};
+		c.onclose = () => {
+            if (this.conn !== c) return;
+            this.focusStatus = "未连接";
+			this.connected = false;
+			this.statusText = "连接断开";
+			this.scheduleReconnect();
+		};
+		c.onerror = (res) => {
+            if (this.conn !== c) return;
+            this.focusStatus = "未连接";
+			this.connected = false;
+			const code = res && res.code;
+			if (code === 1001) {
+				this.statusText = "请检查手机端";
+			} else if (code === 1006) {
+				this.statusText = "连接断开";
+			} else {
+				this.statusText = "未连接";
+			}
+			this.scheduleReconnect();
+		};
+		c.onmessage = (res) => {
+            if (this.conn !== c) return;
+			let d = res ? res.data : null;
+			if (typeof d === "string") {
+				try {
+					d = JSON.parse(d);
+				} catch (e) {
+					return;
+				}
+			}
+            if (d && typeof d.data === "string" && !d.op && typeof d.ok !== "boolean") {
+                try { d = JSON.parse(d.data); } catch (ignored) { return; }
+            }
+            if (d && d.op === "ping" && d.request === "focus_status") {
+                this.focusStatus = "收到手机探测";
+                this.send({op:"focus_status"});
+                return;
+            }
+            if (!d || typeof d.ok !== "boolean") return;
+            if (this.reconnectTimer) {
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = null;
+            }
+            if (d.note) this.acceptNote(d.note);
+            if (d.phone_alive === false) {
+                this.connected=false;
+                this.statusText="等待手机";
+                this.focusStatus="请打开 Lumo";
+                return;
+            }
+            this.heartbeatMisses=0;
+            this.connected=true;
+            // 触控指令回执：按 id 匹配，收到即清掉超时计时器
+            const ackTap = this.pendingTap && d.id !== undefined && d.id === this.pendingTap.id;
+            if (ackTap) {
+                clearTimeout(this.tapTimer);
+                this.tapTimer = null;
+                this.pendingTap = null;
+            }
+            if (d.pong && typeof d.running !== "boolean") {
+                this.statusText = "已连接";
+                return;
+            }
+            if (typeof d.running === "boolean") {
+                if (this.awaiting && d.ok === false) {
+                    clearTimeout(this.ackTimer);
+                    this.ackTimer = null;
+                    this.awaiting = "";
+                } else if (this.awaiting && d.running && (d.paused === true) === (this.awaiting === "focus_pause")) {
+                    clearTimeout(this.ackTimer);
+                    this.ackTimer = null;
+                    this.awaiting = "";
+                }
+                this.focusRunning = d.running;
+                this.focusPaused = d.paused === true;
+                this.focusStatus = !d.running
+                    ? "未运行"
+                    : d.paused === true
+                        ? "已暂停"
+                        : "正在识别";
+            }
+            if (d.ok === false) {
+                if (d.running === false) {
+                    this.connected = true;
+                    this.statusText = "已连接";
+                } else {
+                    this.statusText = d.expired ? "指令已过期" : ("" + (d.error || "操作失败"));
+                }
+            } else {
+                this.connected = true;
+                this.statusText = "已连接";
+            }
+		};
+		this.refreshState();
+		this.beatTimer = setInterval(() => {
+			this.heartbeat();
+		}, 5000);
+	},
+
+	scheduleReconnect() {
+		if (this.reconnectTimer) return;
+		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			this.teardown();
+			this.setup();
+		}, 3000);
+	},
+
+	focusCommand(op) {
+		if (!this.conn) {
+			this.focusStatus = "手环未连接";
+			return;
+		}
+        if (!this.connected) { this.focusStatus="等待手机回应";this.refreshState();return; }
+        if (this.awaiting) return;
+        this.focusStatus = op === "focus_pause" ? "正在暂停…" : "正在继续…";
+        this.awaiting=op;
+        if (!this.send({op:op})) {
+            this.awaiting="";
+            this.focusStatus="发送失败";
+            return;
+        }
+        this.ackTimer=setTimeout(() => {
+            if (!this.awaiting) return;
+            this.awaiting="";
+            this.focusStatus="未收到回执";
+            this.send({op:"focus_status"});
+        },5000);
+	},
+
+	pauseFocus() {
+		this.focusCommand("focus_pause");
+	},
+
+	resumeFocus() {
+		this.focusCommand("focus_resume");
+	},
+
+	teardown() {
+        this.cancelTouch();
+        if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+        if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
+        if (this.tapTimer) { clearTimeout(this.tapTimer); this.tapTimer = null; }
+        this.pendingTap = null;
+        this.awaiting="";
+        this.heartbeatMisses=0;
+		if (this.lpTimer) {
+			clearTimeout(this.lpTimer);
+			this.lpTimer = null;
+		}
+		if (this.flushTimer) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		if (this.beatTimer) {
+			clearInterval(this.beatTimer);
+			this.beatTimer = null;
+		}
+		this.conn = null;
+		this.connected = false;
+        this.statusText = "等待手机";
+        this.focusStatus = "检查中…";
+		this.pending = 0;
+	},
+
+    refreshState() {
+        const c = this.conn;
+        if (!c) return;
+        if (!this.connected) {
+            this.wireMode = this.heartbeatMisses % 3;
+            this.statusText = "等待手机";
+            this.focusStatus = "探测 " + this.wireMode + " / " + this.wireReport;
+        }
+        // 只探测状态，不重放点击、暂停或继续。部分固件不会触发 onopen。
+        this.send({op:"focus_status"});
+    },
+
+	heartbeat() {
+		if (!this.conn) {
+			this.scheduleReconnect();
+			return;
+		}
+        this.heartbeatMisses++;
+        if (this.heartbeatMisses >= 3) {
+            this.connected=false;
+            this.statusText="连接超时";
+            this.focusStatus="等待手机";
+            this.pending=0;
+            this.cancelTouch();
+            this.scheduleReconnect();
+            return;
+        }
+		if (this.connected) {
+			this.send({ op: "focus_status" });
+		} else {
+			this.refreshState();
+		}
+	},
+
+	send(obj) {
+		if (!this.conn) return false;
+		if (obj.op === "move" && this.pending > 4) return false;
+		if (obj.op !== "ping" && obj.op !== "focus_status") {
+			obj.sid = this.sid;
+			obj.seq = ++this.seq;
+		}
+		const channel = this.conn;
+        const mode = this.wireMode;
+        if (obj.op === "focus_status" && this.notes.length) {
+            obj.seen = this.notes.map(n => n.id);
+        }
+        const raw = JSON.stringify(obj);
+        const packet = mode === 0 ? {data:raw} : mode === 1 ? obj : raw;
+		this.pending++;
+		try {
+			channel.send({
+				data: packet,
+				success: () => {
+                    if (this.conn !== channel) return;
+                    if (!this.connected && obj.op === "focus_status") {
+                        this.focusStatus = "已发 " + mode + " / " + this.wireReport;
+                    }
+                    this.pending = Math.max(0, this.pending - 1);
+				},
+				fail: (res, code) => {
+                    if (this.conn !== channel) return;
+                    const err = code || (res && (res.code || res.errCode)) || (typeof res === "number" ? res : "?");
+					this.pending = Math.max(0, this.pending - 1);
+					if (obj.op !== "ping" && obj.op !== "move") {
+						this.statusText = "发送失败 " + err;
+                        this.wireReport = mode + ":" + err;
+                        this.focusStatus = String((res && (res.data || res.message)) || (typeof res === "string" ? res : "错误 " + err)).slice(0, 24);
+                        if (!this.connected && typeof channel.diagnosis === "function") {
+                            try {
+                                channel.diagnosis({timeout: 3000, success: (r) => {
+                                    if (this.conn === channel && !this.connected && r) this.focusStatus = "发送 " + err + " / 诊断 " + r.status;
+                                }, fail: () => {}});
+                            } catch (ignored) {}
+                        }
+						if (obj.id && this.pendingTap && this.pendingTap.id === obj.id) {
+							clearTimeout(this.tapTimer);
+							this.tapTimer = null;
+							this.pendingTap = null;
+						}
+					}
+				},
+			});
+		} catch (e) {
+			this.pending = Math.max(0, this.pending - 1);
+            this.statusText = "发送异常";
+            this.focusStatus = String(e.message || e).slice(0,24);
+            return false;
+		}
+		return true;
+	},
+
+	/** 需要回执的触控指令：超时未收到回执时明确提示，不误报成功。 */
+	sendTap(obj) {
+		if (!this.connected) {
+			this.refreshState();
+			this.statusText = "等待连接";
+			return false;
+		}
+		const id = ++this.cmdSeq;
+		obj.id = id;
+		if (this.tapTimer) clearTimeout(this.tapTimer);
+		this.pendingTap = { id: id };
+		this.tapTimer = setTimeout(() => {
+			this.tapTimer = null;
+			if (this.pendingTap && this.pendingTap.id === id) {
+				this.pendingTap = null;
+				this.statusText = "未收到回执";
+			}
+		}, 1500);
+		if (!this.send(obj)) {
+			clearTimeout(this.tapTimer);
+			this.tapTimer = null;
+			this.pendingTap = null;
+			this.statusText = "发送失败";
+			return false;
+		}
+		return true;
+	},
+
+	tapOp(op) {
+        if (!this.connected) { this.refreshState(); return; }
+		if (op === "scrollUp") {
+			this.sendTap({ op: "scroll", dy: -600 });
+		} else if (op === "scrollDown") {
+			this.sendTap({ op: "scroll", dy: 600 });
+		} else {
+			this.sendTap({ op: op });
+		}
+	},
+
+	getTouch(e) {
+		if (e && e.touches && e.touches.length) return e.touches[0];
+		if (e && e.changedTouches && e.changedTouches.length) return e.changedTouches[0];
+		return null;
+	},
+
+    cancelTouch(sendCancelFlag) {
+        if(this.lpTimer) clearTimeout(this.lpTimer);
+        if(this.flushTimer) clearTimeout(this.flushTimer);
+        this.lpTimer=null; this.flushTimer=null;
+        const wasTouching=this.touching;
+        this.touching=false; this.accX=0; this.accY=0;
+        this.moved=false; this.lpFired=false;
+        // 手势被系统打断/页面失焦时，明确通知手机取消已排队的触控动作
+        if (sendCancelFlag && wasTouching && this.conn && this.connected) {
+            this.send({ op: "cancel" });
+        }
+    },
+	onPadStart(e) {
+		const t = this.getTouch(e);
+		if (!t || !this.connected || this.touching) return;
+        this.touching=true;
+		this.lastX = t.clientX;
+		this.lastY = t.clientY;
+		this.moved = false;
+		this.lpFired = false;
+		this.accX = 0;
+		this.accY = 0;
+		if (this.lpTimer) {
+			clearTimeout(this.lpTimer);
+			this.lpTimer = null;
+		}
+		this.lpTimer = setTimeout(() => {
+			this.lpTimer = null;
+			if (!this.moved && !this.lpFired) {
+				this.lpFired = true;
+				this.sendTap({ op: "longpress" });
+			}
+		}, 550);
+	},
+
+	onPadMove(e) {
+        if (!this.touching) return;
+		const t = this.getTouch(e);
+		if (!t) return;
+		const dx = t.clientX - this.lastX;
+		const dy = t.clientY - this.lastY;
+		this.lastX = t.clientX;
+		this.lastY = t.clientY;
+		if (!this.moved && (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5)) {
+			this.moved = true;
+			if (this.lpTimer) {
+				clearTimeout(this.lpTimer);
+				this.lpTimer = null;
+			}
+		}
+		if (this.moved) {
+			this.accX += dx;
+			this.accY += dy;
+			this.scheduleFlush();
+		}
+	},
+
+	onPadEnd() {
+        if (!this.touching) return;
+        this.touching=false;
+		if (this.lpTimer) {
+			clearTimeout(this.lpTimer);
+			this.lpTimer = null;
+		}
+		if (this.flushTimer) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		this.flush();
+		if (!this.moved && !this.lpFired) {
+			this.sendTap({ op: "click" });
+		}
+		this.moved = false;
+		this.lpFired = false;
+	},
+
+	scheduleFlush() {
+		if (this.flushTimer) return;
+		this.flushTimer = setTimeout(() => {
+			this.flushTimer = null;
+			this.flush();
+		}, 50);
+	},
+
+	flush() {
+		const dx = this.accX;
+		const dy = this.accY;
+		if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return;
+		const ok = this.send({
+			op: "move",
+			dx: Math.round(dx * 10) / 10,
+			dy: Math.round(dy * 10) / 10,
+		});
+		if (ok) {
+			this.accX = 0;
+			this.accY = 0;
+		}
+	},
+};
+</script>

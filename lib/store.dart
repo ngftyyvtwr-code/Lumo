@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models.dart';
+import 'permission_policy.dart';
+import 'focus_mode_bridge.dart';
 import 'phone_control.dart';
 import 'skills.dart';
 import 'skydive/safety.dart';
@@ -52,6 +54,19 @@ class AppStore extends ChangeNotifier {
 
   /// 自动同意所有工具（不再逐个弹确认面板）
   bool autoApproveAllTools = false;
+
+  /// 新对话默认权限档：readonly（仅可查看）| workspace（工作区内修改，默认）| full（完全权限）
+  /// full 与 autoApproveAllTools 同步（旧开关兼容）；L3 高危任何档位都强制确认
+  String permissionMode = permWorkspace;
+
+  /// 手机操控确认：always_allow（始终免确认）| sensitive（敏感操作先确认，默认）| every（每次都确认）
+  String phoneConfirm = phoneConfirmSensitive;
+
+  /// 「访问手机文件」开关（AI 可读写手机存储；对应系统所有文件访问权限）
+  bool fileAccessEnabled = false;
+
+  /// 能力引导页（「想让 Lumo 帮你做哪些事」）是否已完成 / 跳过
+  bool onboardingDone = false;
 
   /// 打开 App 时自动检查并索要系统权限（无障碍屏幕操作、相册读取）
   bool askPermissionsOnLaunch = true;
@@ -137,6 +152,14 @@ class AppStore extends ChangeNotifier {
         watchAutoSync = (j['watchAutoSync'] as bool?) ?? true;
         thinkingEffort = (j['thinkingEffort'] ?? 'none') as String;
         autoApproveAllTools = (j['autoApproveAll'] ?? false) == true;
+        permissionMode = j.containsKey('permissionMode')
+            ? normalizePermMode(j['permissionMode'] as String?)
+            : (autoApproveAllTools ? permFull : permWorkspace);
+        phoneConfirm = normalizePhoneConfirm(j['phoneConfirm'] as String?);
+        fileAccessEnabled = (j['fileAccessEnabled'] ?? false) == true;
+        onboardingDone = (j['onboardingDone'] ?? false) == true;
+        // 兼容：旧数据里 autoApproveAll=true 视为 full 档
+        autoApproveAllTools = permissionMode == permFull;
         askPermissionsOnLaunch = (j['askPermissionsOnLaunch'] ?? true) == true;
         notifyOnEvents = (j['notifyOnEvents'] ?? true) == true;
         unlimitedToolRounds = (j['unlimitedToolRounds'] ?? true) == true;
@@ -247,6 +270,10 @@ class AppStore extends ChangeNotifier {
       'watchAutoSync': watchAutoSync,
       'thinkingEffort': thinkingEffort,
       'autoApproveAll': autoApproveAllTools,
+      'permissionMode': permissionMode,
+      'phoneConfirm': phoneConfirm,
+      'fileAccessEnabled': fileAccessEnabled,
+      'onboardingDone': onboardingDone,
       'askPermissionsOnLaunch': askPermissionsOnLaunch,
       'notifyOnEvents': notifyOnEvents,
       'unlimitedToolRounds': unlimitedToolRounds,
@@ -406,6 +433,7 @@ class AppStore extends ChangeNotifier {
   void setWatchAutoSync(bool v) {
     if (watchAutoSync == v) return;
     watchAutoSync = v;
+    FocusModeBridge.syncEnabled(v);
     save();
     notifyListeners();
   }
@@ -418,8 +446,68 @@ class AppStore extends ChangeNotifier {
   }
 
   void setAutoApproveAllTools(bool v) {
+    // 旧开关「自动同意所有工具」现在等价于权限档「完全权限」
     if (autoApproveAllTools == v) return;
     autoApproveAllTools = v;
+    permissionMode = v ? permFull : permWorkspace;
+    save();
+    notifyListeners();
+  }
+
+  /// 设置「新对话默认」权限档（影响之后新开的对话；已单独设置权限档的会话保持不变）
+  void setPermissionMode(String m) {
+    final nm = normalizePermMode(m);
+    if (permissionMode == nm) return;
+    permissionMode = nm;
+    autoApproveAllTools = nm == permFull;
+    save();
+    notifyListeners();
+  }
+
+  void setPhoneConfirm(String v) {
+    final nv = normalizePhoneConfirm(v);
+    if (phoneConfirm == nv) return;
+    phoneConfirm = nv;
+    save();
+    notifyListeners();
+  }
+
+  void setFileAccessEnabled(bool v) {
+    if (fileAccessEnabled == v) return;
+    fileAccessEnabled = v;
+    save();
+    notifyListeners();
+  }
+
+  void setOnboardingDone(bool v) {
+    if (onboardingDone == v) return;
+    onboardingDone = v;
+    save();
+    notifyListeners();
+  }
+
+  /// 某个会话实际生效的权限档：会话单独设置过就用会话的，否则跟随「新对话默认」
+  String effectivePermissionMode(ChatSession s) =>
+      s.permissionMode.isEmpty ? permissionMode : normalizePermMode(s.permissionMode);
+
+  /// 某个会话生效的审批策略
+  PermissionPolicy policyFor(ChatSession s) => PermissionPolicy(
+        mode: effectivePermissionMode(s),
+        phoneConfirm: phoneConfirm,
+      );
+
+  /// 会话级权限档覆盖：'' = 跟随默认
+  void setSessionPermissionMode(ChatSession s, String m) {
+    s.permissionMode = m.isEmpty ? '' : normalizePermMode(m);
+    touch(s);
+    save();
+    notifyListeners();
+  }
+
+  /// 会话级预设（standard / chat / ptc / minimal / creative / companion）
+  void setSessionPreset(ChatSession s, String presetId) {
+    s.preset = presetId;
+    touch(s);
     save();
     notifyListeners();
   }
@@ -491,6 +579,18 @@ class AppStore extends ChangeNotifier {
 
   /// 这个模型是否还能接收图片（true=可以试试把截图附给它；false=已知不支持）
   bool modelSeesImages(String model) => !noVisionModels.contains(model);
+
+  /// 手动设置某模型是否「看不到图片」（设置页开关）：设为不支持后，DSL 截图/用户附图都用本机 OCR 文字回执；
+  /// 设为支持则移出黑名单，下次请求直接附图片（若接口仍报 400 会自动重新加入黑名单）。
+  void setModelNoVision(String model, bool noVision) {
+    if (model.isEmpty) return;
+    final changed =
+        noVision ? noVisionModels.add(model) : noVisionModels.remove(model);
+    if (changed) {
+      save();
+      notifyListeners();
+    }
+  }
 
   /// 记住某个模型不支持图片输入（下次不再把截图塞进请求）
   void markModelNoVision(String model) {

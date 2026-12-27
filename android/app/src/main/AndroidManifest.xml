@@ -11,10 +11,13 @@
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR"/>
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
-    <uses-permission android:name="moe.shizuku.manager.permission.API_V23"/>
+    <!-- 「访问手机文件」：Android 11+ 所有文件访问权限（需在系统页手动开关，不随运行时弹窗授予） -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <!-- 「语音输入」：离线识别模型未内置前先申请麦克风权限 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <application
         android:label="Lumo"
+        android:networkSecurityConfig="@xml/lumo_network_policy"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
@@ -71,26 +74,6 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="mediaProjection" />
-        <!-- Shizuku 特权通道：用于国行澎湃 OS 原生超级岛 XMSF 白名单绕过 -->
-        <meta-data
-            android:name="moe.shizuku.privileged.api_version"
-            android:value="13" />
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/island_file_paths" />
-        </provider>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
@@ -112,6 +95,8 @@
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
         </intent>
-        <package android:name="moe.shizuku.privileged.api"/>
+        <provider android:authorities="miui.statusbar.notification.public"/>
+        <package android:name="com.mi.health"/>
+        <package android:name="com.xiaomi.wearable"/>
     </queries>
 </manifest>

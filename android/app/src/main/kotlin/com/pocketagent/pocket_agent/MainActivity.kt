@@ -18,6 +18,11 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        @Volatile
+        private var a11yListenerInstalled = false
+    }
+
     private val channelName = "pocket_agent/accessibility"
     private val photoPermRequestCode = 47821
     private val notifPermRequestCode = 47822
@@ -90,10 +95,51 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         // 回到 App 时兜底：若用户开着「手表鼠标」但服务被系统重启过，这里补一次恢复
         try { WatchMouse.onServiceReady(this) } catch (_: Exception) {}
+        // 回到 App 就注册小米手环互联桥（幂等）：手环快应用主动连过来时手机端要有人监听，
+        // 不能等用户先打开「手表鼠标」开关才监听，否则手环端一直「等待手机」。
+        try { WatchBandBridge.start(this) } catch (_: Exception) {}
+        // 回到前台立即把无障碍真实状态推给 Flutter，避免从系统设置返回时页面停留在旧状态
+        pushAccessibilityState()
         // 用户从系统设置页返回：延迟 500ms 结算当前权限项，自动继续队列下一项（无论该项是否开启都不死卡）
         if (pendingSettingsResult != null && leftForSettings) {
             permHandler.postDelayed({ completePendingSettingsNow() }, 500)
         }
+    }
+
+    /**
+     * 手环快应用的互联依赖本机「小米运动健康」：已安装就直接打开它；没装就跳应用商店的安装页。
+     * 返回给 Flutter 显示的提示文案。
+     */
+    private fun openMiHealthInstall(): String {
+        for (p in listOf("com.mi.health", "com.xiaomi.wearable")) {
+            try {
+                val it = packageManager.getLaunchIntentForPackage(p)
+                if (it != null) {
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(it)
+                    return "已打开小米运动健康：请确认手环已连接，再回到 Lumo 看状态"
+                }
+            } catch (_: Exception) {}
+        }
+        for (u in listOf(
+            "market://details?id=com.mi.health",
+            "https://app.mi.com/details?id=com.mi.health",
+        )) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return "本机未安装小米运动健康，已跳转应用商店安装页"
+            } catch (_: Exception) {}
+        }
+        return "请在手机应用商店搜索并安装「小米运动健康」，登录后连接手环"
+    }
+
+    private fun pushAccessibilityState() {
+        try {
+            val snapshot = PocketAccessibilityService.stateSnapshot(this)
+            TaskRuntime.methodChannel?.invokeMethod("onAccessibilityState", snapshot)
+        } catch (_: Exception) {}
     }
 
     private fun completePendingSettingsNow() {
@@ -149,20 +195,37 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) { true }
     }
 
+    /** 「所有文件访问权限」（MANAGE_EXTERNAL_STORAGE）：Android 11+ 才有，低版本默认 true */
+    private fun allFilesGranted(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager() else true
+        } catch (_: Exception) { false }
+    }
+
+    private fun micGranted(): Boolean {
+        return try {
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Exception) { false }
+    }
+
     private fun buildPermissionMap(): Map<String, Any> {
         val batteryOk = isBatteryIgnored()
-        val a11y = isAccessibilityServiceEnabled()
+        val a11yState = PocketAccessibilityService.stateSnapshot(this)
+        val a11y = a11yState["enabled"] == true
         val photos = hasPhotoPermission()
         val notif = notificationsGranted()
         val overlay = OverlayController.canDraw(this)
         return mapOf(
             "supported" to true,
             "accessibility" to a11y,
-            "accessibilityRunning" to (PocketAccessibilityService.instance != null),
+            "accessibilityRunning" to (a11yState["running"] == true),
+            "accessibilitySeq" to (a11yState["seq"] ?: 0L),
             "photos" to photos,
             "notifications" to notif,
             "overlay" to overlay,
             "battery" to batteryOk,
+            "allFiles" to allFilesGranted(),
+            "microphone" to micGranted(),
             "versionCode" to try {
                 @Suppress("DEPRECATION")
                 (packageManager.getPackageInfo(packageName, 0).versionCode.toLong())
@@ -221,25 +284,6 @@ class MainActivity : FlutterActivity() {
                 try {
                     when (islandPreview) {
                         "hide" -> OverlayController.hide(this)
-                        "native" -> {
-                            Thread {
-                                val st = HyperIsland.previewNative(this@MainActivity, "auto")
-                                runOnUiThread {
-                                    if (st["fallbackFloating"] == true) {
-                                        OverlayController.showPreview(this@MainActivity, "auto")
-                                    }
-                                }
-                            }.start()
-                        }
-                        "shizukuInstall" -> {
-                            val r = ShizukuIslandHelper.installBundledShizuku(this@MainActivity)
-                            android.widget.Toast.makeText(this@MainActivity, "installBundledShizuku: $r", android.widget.Toast.LENGTH_LONG).show()
-                        }
-                        "shizukuPerm" -> {
-                            ShizukuIslandHelper.requestPermission { ok ->
-                                android.widget.Toast.makeText(this@MainActivity, "Shizuku permission: $ok", android.widget.Toast.LENGTH_LONG).show()
-                            }
-                        }
                         else -> OverlayController.showPreview(this, islandPreview)
                     }
                 } catch (_: Exception) {
@@ -254,18 +298,21 @@ class MainActivity : FlutterActivity() {
         val mc = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         TaskRuntime.methodChannel = mc
         TaskNotifier.ensureChannels(this)
+        if (!a11yListenerInstalled) {
+            a11yListenerInstalled = true
+            PocketAccessibilityService.addStateListener { snapshot ->
+                permHandler.post {
+                    try { TaskRuntime.methodChannel?.invokeMethod("onAccessibilityState", snapshot) } catch (_: Exception) {}
+                }
+            }
+        }
         mc
             .setMethodCallHandler { call, result ->
                 val svc = PocketAccessibilityService.instance
                 try {
                     when (call.method) {
                         "status" -> {
-                            result.success(
-                                mapOf(
-                                    "enabled" to isAccessibilityServiceEnabled(),
-                                    "running" to (svc != null)
-                                )
-                            )
+                            result.success(PocketAccessibilityService.stateSnapshot(this))
                         }
                         // 系统权限状态（无障碍 + 悬浮窗 + 通知 + 相册 + 电池优化白名单）
                         "permissionStatus" -> {
@@ -337,6 +384,48 @@ class MainActivity : FlutterActivity() {
                                 { isAccessibilityServiceEnabled() },
                                 { Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS) }
                             )
+                        }
+                        // 「所有文件访问权限」挂起式申请：Android 11+ 跳应用专属所有文件访问页，返回后自动回传
+                        "requestAllFilesAccessAwait" -> {
+                            if (Build.VERSION.SDK_INT < 30) {
+                                result.success(buildPermissionMap())
+                            } else {
+                                launchSettingsForResult(
+                                    result,
+                                    { allFilesGranted() },
+                                    {
+                                        try {
+                                            Intent(
+                                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                android.net.Uri.parse("package:$packageName")
+                                            )
+                                        } catch (_: Exception) {
+                                            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        // 麦克风运行时权限（语音输入），复用批量运行时权限回调刷新整张权限表
+                        "requestMicPermission" -> {
+                            if (micGranted()) {
+                                result.success(buildPermissionMap())
+                            } else {
+                                pendingBatchPermResult?.let {
+                                    pendingBatchPermResult = null
+                                    it.success(buildPermissionMap())
+                                }
+                                pendingBatchPermResult = result
+                                try {
+                                    requestPermissions(
+                                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                                        batchPermRequestCode
+                                    )
+                                } catch (_: Exception) {
+                                    pendingBatchPermResult = null
+                                    result.success(buildPermissionMap())
+                                }
+                            }
                         }
                         // 应用详情设置页（处理权限被拒/荣耀「受限设置」右上角⋮允许受限设置）
                         "openAppDetailsSettings" -> {
@@ -445,7 +534,10 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                         "hyperIslandStatus" -> {
-                            result.success(HyperIsland.statusMap(this))
+                            Thread {
+                                val st = HyperIsland.statusMap(applicationContext)
+                                runOnUiThread { result.success(st) }
+                            }.start()
                         }
                         "setNativeIslandEnabled" -> {
                             val en = call.argument<Boolean>("enabled") ?: true
@@ -457,71 +549,26 @@ class MainActivity : FlutterActivity() {
                             val mode = call.argument<String>("mode") ?: "auto"
                             Thread {
                                 val st = HyperIsland.previewNative(this@MainActivity, mode)
-                                runOnUiThread {
-                                    if (st["fallbackFloating"] == true) {
-                                        OverlayController.showPreview(
-                                            this@MainActivity,
-                                            if (mode == "native" || mode == "nativeTest") "auto" else mode
-                                        )
-                                    }
-                                    result.success(st)
-                                }
+                                runOnUiThread { result.success(st) }
                             }.start()
-                        }
-                        "setShizukuBypassEnabled" -> {
-                            val en = call.argument<Boolean>("enabled") ?: true
-                            HyperIsland.setShizukuBypassEnabled(this, en)
-                            result.success(true)
-                        }
-                        "installBundledShizuku" -> {
-                            result.success(ShizukuIslandHelper.installBundledShizuku(this))
-                        }
-                        "openShizukuApp" -> {
-                            result.success(ShizukuIslandHelper.openShizukuApp(this))
-                        }
-                        "requestShizukuPermission" -> {
-                            ShizukuIslandHelper.requestPermission { ok ->
-                                result.success(ok)
-                            }
-                        }
-                        "openShizukuFocusSettings" -> {
-                            // HyperBridge 官方指引用小米系统通知策略页打开状态栏/焦点通知开关（失败回退应用通知设置页）
-                            val opened = try {
-                                val intent = Intent("miui.intent.action.APP_NOTIFICATION_TWEAK_SETTINGS")
-                                    .putExtra("app_package_name", packageName)
-                                startActivity(intent)
-                                true
-                            } catch (_: Throwable) {
-                                HyperIsland.openAppNotificationSettings(this)
-                            }
-                            result.success(opened)
                         }
                         "openAppNotificationSettings" -> {
                             result.success(HyperIsland.openAppNotificationSettings(this))
                         }
-                        "showTaskOverlay" -> {
+                        "showTaskOverlay", "updateTaskOverlay" -> {
                             val text = call.argument<String>("text") ?: "任务运行中"
                             val paused = call.argument<Boolean>("paused") ?: false
                             val detail = call.argument<String>("detail")
-                            val phase = call.argument<String>("phase")
-                            val resultText = call.argument<String>("resultText")
-                            val expand = call.argument<Boolean>("expand")
-                            OverlayController.showInternal(
-                                this, text, paused, detail, phase, resultText, expand, allowShow = true
-                            )
-                            result.success(true)
-                        }
-                        "updateTaskOverlay" -> {
-                            val text = call.argument<String>("text") ?: "任务运行中"
-                            val paused = call.argument<Boolean>("paused") ?: false
-                            val detail = call.argument<String>("detail")
-                            val phase = call.argument<String>("phase")
-                            val resultText = call.argument<String>("resultText")
-                            val expand = call.argument<Boolean>("expand")
-                            OverlayController.showInternal(
-                                this, text, paused, detail, phase, resultText, expand,
-                                allowShow = TaskRuntime.currentToken.isNotEmpty()
-                            )
+                            if (call.method == "showTaskOverlay") {
+                                TaskRuntime.currentToken = call.argument<String>("token") ?: ""
+                                HyperIsland.taskEnabled = true
+                                HyperIsland.cancel(this)
+                            }
+                            if (TaskRuntime.currentToken.isNotEmpty()) {
+                                TaskRuntime.lastStepText = text
+                                TaskRuntime.isPaused = paused
+                                TaskNotifier.updateRunningNotification(this,detail?.takeIf { it.isNotBlank() } ?: text,paused)
+                            }
                             result.success(true)
                         }
                         "hideTaskOverlay" -> {
@@ -571,13 +618,16 @@ class MainActivity : FlutterActivity() {
                             val overlay = call.argument<Boolean>("overlay") ?: false
                             TaskRuntime.lastStepText = text
                             TaskRuntime.isPaused = paused
+                            HyperIsland.taskEnabled = overlay
                             TaskNotifier.updateRunningNotification(this, text, paused)
-                            if (overlay) OverlayController.update(text, paused)
+
                             result.success(true)
                         }
                         "stopTaskService" -> {
                             val keepOverlay = call.argument<Boolean>("keepOverlay") ?: false
                             TaskRuntime.keepOverlayOnStop = keepOverlay
+                            HyperIsland.taskEnabled = false
+                            getSystemService(android.app.NotificationManager::class.java)?.cancel(TaskNotifier.RUNNING_NOTIF_ID)
                             try {
                                 stopService(Intent(this, TaskControlService::class.java))
                             } catch (_: Exception) {
@@ -655,7 +705,7 @@ class MainActivity : FlutterActivity() {
                                     p
                                 )
                             }
-                            OverlayController.update(txt, p)
+
                             result.success(true)
                         }
                         "openSettings" -> {
@@ -670,13 +720,22 @@ class MainActivity : FlutterActivity() {
                             result.success(WatchMouse.status())
                         }
                         "watchMouseStatus" -> result.success(WatchMouse.status())
+                        "astroMouse" -> {
+                            WatchFocusBridge.allowMouse(call.argument<Boolean>("enabled") == true)
+                            result.success(WatchMouse.status())
+                        }
+                        "watchMouseVisibility" -> result.success(WatchMouse.setVisible(call.argument<Boolean>("visible") == true))
+                        "appVersionName" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
                         "watchMouseConfig" -> {
                             val size = call.argument<Number>("size_dp")?.toDouble()
                             val sp = call.argument<Number>("speed")?.toDouble()
                             result.success(WatchMouse.config(this, size, sp))
                         }
                         // 让手环直接打开「腕上鼠标」快应用（小米手环 9 Pro）
-                        "watchBandOpen" -> result.success(WatchBandBridge.launchOnBand())
+                        "watchBandOpen" -> WatchBandBridge.launchOnBand { result.success(it) }
+                                "watchBandInstallGuide" -> result.success(openMiHealthInstall())
+                        // 本机 OCR：把截图/附图里的文字和行中心坐标识别出来，给不支持图片输入的纯文本模型当「文字回执」（不依赖无障碍服务）
+                        "ocr" -> ScreenOcr.recognize(call.argument<String>("path")) { r -> result.success(r) }
                         else -> {
                             if (svc == null) {
                                 result.error(
@@ -762,6 +821,14 @@ class MainActivity : FlutterActivity() {
                     }
                     "isRunning" -> result.success(FocusCaptureService.isRunning)
                     "isPaused" -> result.success(FocusCaptureService.isPaused)
+                    "deliveryStatus" -> result.success(FocusCaptureService.displayStatus())
+                    "syncEnabled" -> {
+                        FocusCaptureService.setSyncEnabled(call.argument<Boolean>("enabled") == true)
+                        result.success(null)
+                    }
+                    "bridgeStatus" -> result.success(WatchFocusBridge.diagnostics().toString())
+                    "setPaused" -> result.success(FocusCaptureService.handleWatchCommand(
+                        if (call.argument<Boolean>("paused") == true) "focus_pause" else "focus_resume"))
                     "getIslandStatus" -> result.success(focusIslandStatus())
                     "requestNotificationPermission" -> requestFocusNotificationPermission(result)
                     "sendIslandTest" -> {
@@ -933,17 +1000,8 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun isAccessibilityServiceEnabled(): Boolean {
-        val flat = ComponentName(this, PocketAccessibilityService::class.java).flattenToString()
-        val short = ComponentName(this, PocketAccessibilityService::class.java).flattenToShortString()
-        val enabled = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return enabled.split(':').any {
-            it.equals(flat, ignoreCase = true) || it.equals(short, ignoreCase = true)
-        }
-    }
+    private fun isAccessibilityServiceEnabled(): Boolean =
+        PocketAccessibilityService.isEnabledInSystem(this)
 
     private fun photoPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= 33) {

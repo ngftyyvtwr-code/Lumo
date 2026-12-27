@@ -82,5 +82,87 @@ void main() {
       expect(evaluateGlobalKey(keyName: 'BACK', userText: '帮我完成练习'), isNull);
       expect(evaluateGlobalKey(keyName: 'HOME', userText: '先回桌面再打开设置'), isNull);
     });
+
+    test('刚从学习通切回 Lumo 后，短跟进「作答…」再切回学习通放行（不误拦）', () {
+      final r = evaluateAppJump(
+        targetPkg: 'com.chaoxing.mobile',
+        targetLabel: '学习通',
+        userText: '作答',
+        recentExternalPkgs: const {'com.chaoxing.mobile'},
+        lastExternalPkg: 'com.chaoxing.mobile',
+        lastExternalLabel: '学习通',
+        selfRequestedByUser: false,
+      );
+      expect(r, isNull);
+    });
+
+    test('只是在历史里用过学习通、但当前没点名且最近外部应用不是它时，仍拦截', () {
+      final r = evaluateAppJump(
+        targetPkg: 'com.chaoxing.mobile',
+        targetLabel: '学习通',
+        userText: '完成学习通的这个练习',
+        recentExternalPkgs: const {'com.larus.nova'},
+        lastExternalPkg: 'com.larus.nova',
+        lastExternalLabel: '豆包',
+        selfRequestedByUser: false,
+      );
+      expect(r, isNull); // 文本里明确点名了学习通 → 放行
+      final r2 = evaluateAppJump(
+        targetPkg: 'com.chaoxing.mobile',
+        targetLabel: '学习通',
+        userText: '帮我做这道题',
+        recentExternalPkgs: const {'com.larus.nova'},
+        lastExternalPkg: 'com.larus.nova',
+        lastExternalLabel: '豆包',
+        selfRequestedByUser: false,
+      );
+      expect(r2, isNotNull);
+      expect(r2, contains('已拦截跳转到学习通'));
+    });
+
+    test('detectExplicitAppMention 只认明确点名的 App', () {
+      expect(detectExplicitAppMention('打开学习通'), '学习通');
+      expect(detectExplicitAppMention('完成学习通的这个练习'), '学习通');
+      expect(detectExplicitAppMention('去微信发消息给老板'), '微信');
+      expect(detectExplicitAppMention('玩欢乐斗地主'), '欢乐斗地主');
+      expect(detectExplicitAppMention('帮我做这道题'), isNull);
+      expect(detectExplicitAppMention('在设置里切换模型'), isNull);
+      expect(detectExplicitAppMention(''), isNull);
+    });
+
+    test('extractOpenRequestApp 从「打开/进入 XX」里提取应用名，泛称与无关句返回 null', () {
+      expect(extractOpenRequestApp('打开设置'), '设置');
+      expect(extractOpenRequestApp('帮我打开一下高德地图'), '高德地图');
+      expect(extractOpenRequestApp('打开WPS吧'), 'WPS');
+      expect(extractOpenRequestApp('打开抖音刷视频'), '抖音');
+      expect(extractOpenRequestApp('打开QQ音乐听歌'), 'QQ音乐');
+      expect(extractOpenRequestApp('打开学习通做作业'), '学习通');
+      expect(extractOpenRequestApp('打开设置里的蓝牙'), '设置');
+      expect(extractOpenRequestApp('打开我的世界'), '我的世界');
+      expect(extractOpenRequestApp('打开这个软件'), isNull);
+      expect(extractOpenRequestApp('打开一个应用'), isNull);
+      expect(extractOpenRequestApp('帮我做这道题'), isNull);
+      expect(extractOpenRequestApp('在设置里切换模型'), isNull);
+      expect(extractOpenRequestApp(''), isNull);
+    });
+
+    test('用户口语简称（高德/WPS）也能放行打开对应应用，不再误拦成「用户没要求」', () {
+      String? jump(String userText, String label, String pkg) => evaluateAppJump(
+            targetPkg: pkg,
+            targetLabel: label,
+            userText: userText,
+            recentExternalPkgs: const {},
+            lastExternalPkg: '',
+            lastExternalLabel: '',
+            selfRequestedByUser: false,
+          );
+      expect(jump('打开高德', '高德地图', 'com.autonavi.minimap'), isNull);
+      expect(jump('打开WPS', 'WPS Office', 'cn.wps.moffice_eng'), isNull);
+      expect(jump('打开B站', '哔哩哔哩', 'tv.danmaku.bili'), isNull);
+      expect(jump('打开设置', '设置', 'com.android.settings'), isNull);
+      // 用户没提过的应用仍拦截
+      expect(jump('打开高德', 'QQ', 'com.tencent.mobileqq'), isNotNull);
+      expect(jump('帮我做这道题', '高德地图', 'com.autonavi.minimap'), isNotNull);
+    });
   });
 }

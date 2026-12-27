@@ -2,7 +2,7 @@
 
 一个用 Flutter 写的安卓手机端 AI Agent 客户端（原名「随身智能体 · PocketAgent」）：把「会话、流式对话、工具调用审批、模型渠道、主机切换」搬到手机上，并在此基础上做了无障碍屏幕操作、Skydive DSL 自动执行、专注模式识题 + 手环答案推送、腕上触控板、超级岛通知等扩展。模型请求直连你自己配置的 OpenAI 兼容服务，App 不做中转。
 
-- 版本：1.8.5+45
+- 版本：1.9.4+54
 - 包名：`com.pocketagent.pocket_agent`
 - Flutter：3.50.4（Dart 3.14.4）
 - 最低系统：Android 8.0（minSdk 26）
@@ -22,7 +22,8 @@
 | 图片输入 | `image_picker` 多选相册图片，按 `image_url` 的 base64 data URL 提交给多模态模型 |
 | 模型渠道 | 多渠道（= 多个主机），填 Base URL、API Key、模型 ID，支持一键拉取模型列表、显示连通延迟 |
 | 生成中插话 | 生成过程中发送的消息进队列，本轮结束自动发出；可随时停止生成 |
-| 工具审批 | 拒绝 / 允许一次 / 以后同类工具都允许；审批状态回显在消息里 |
+| 工具审批 + 权限策略 | 三档权限（仅可查看 / 工作区内修改 / 完全权限）、手机操控确认（始终免确认 / 敏感操作确认 / 每次都确认），拒绝 / 允许一次 / 以后同类工具都允许；L3 高危操作永远需要人工确认（`lib/permission_policy.dart`、`lib/pages/permission_page.dart`） |
+| 预设与 Agent | 6 套对话预设（标准 / chat / PTC / 极简 / 创造 / 伙伴），chat 与伙伴不挂工具；首次启动有能力引导页 |
 | 长期记忆 | 「记住……」自动写入长期记忆，新对话自动带上；可在记忆页手动增删 |
 | 外观 | 跟随系统 / 纯白 / 纯黑 三套主题，字号缩放 85%–130%，全部本地持久化 |
 | 通知与保活 | 任务状态通知、前台保活服务、锁屏时快速停止当前任务 |
@@ -35,7 +36,7 @@
 | `phone_tap` / `phone_tap_text` | 按坐标或按文字点击控件 |
 | `phone_swipe` | 滑动、滚动列表 |
 | `phone_input` | 向聚焦输入框输入文字 |
-| `phone_open_app` | 打开已安装应用（Android 11+ 通过 launcher intent 枚举） |
+| `phone_open_app` | 打开已安装应用：支持简称/别名（高德、WPS、B站等 28 组）与包名重试，用户说「打开 XX」时直接尝试、不先反问 |
 | 系统按键 | 返回 / 桌面 / 最近任务 / 通知栏 |
 | 安全引擎（SafetyEngine） | L3 高危操作即使用户开了「自动同意」也必须人工确认；密码框识别；银行卡/身份证等敏感信息打码；支付类 App 防误触；应用「不碰名单」 |
 
@@ -45,6 +46,7 @@
 |---|---|
 | DSL 解析与执行 | `lib/skydive/`：快照回传 → 看图决策 → 坐标点击 → 再截图确认的闭环；执行过程有安全闸 |
 | 技能宏（skills） | `skill_list` / `skill_run` / `skill_save`：把一串 DSL 动作存成本地技能，回放时零模型往返连续执行并回传最后截图 |
+| OCR 文字回执 | 纯文本模型看不到截图时，用本机 ML Kit OCR 把截图转成文字回执（`lib/ocr_receipt.dart` + `ScreenOcr.kt`），支持返回坐标网格 |
 | 业务策略 | 内置斗地主出牌决策辅助（`lib/skydive/doudizhu_ai.dart`）等示例 |
 | 控制台 | 设置 → Skydive 控制台：查看快照、单步执行、调试 DSL |
 
@@ -53,14 +55,14 @@
 | 模块 | 说明 |
 |---|---|
 | 专注模式 | 通过 MediaProjection 屏幕共享前台服务（`FocusCaptureService`）+ ML Kit 中英文 OCR 识别屏幕上的题目 → 调用已配置的模型解题 → 把答案推到手机通知 / 手环 |
-| 手环联动 | 内置 AstroBox 插件桥接（`lib/astrobox_bridge.dart` → `127.0.0.1:42873`），由 `astrobox-bridge/` 下的 AstroBox 插件把手环答案通知发给手环，并接收手环快应用发来的「暂停 / 继续」专注指令 |
+| 手环联动 | 内置 AstroBox 插件桥接（`lib/astrobox_bridge.dart` → `127.0.0.1:42873`），由 `astrobox-bridge/` 下的 AstroBox 插件把手环答案通知发给手环，并接收手环快应用发来的「暂停 / 继续」专注指令与腕上消息；手环快应用源码见 `watch-app/`（小米手环 9 Pro 快应用 1.2.5） |
 | 腕上触控板 | 设置 → 手表鼠标：手机屏幕出现无障碍悬浮光标，并在 `18765` 端口开局域网 HTTP 服务，手表/手环浏览器打开即当作触控板遥控手机（移动、单击、长按、双击、滚动、返回等） |
 
 ### 通知与生态扩展
 
 | 模块 | 说明 |
 |---|---|
-| 超级岛通知 | HyperOS 灵动岛 / 超级岛风格的任务状态横幅（`HyperIsland.kt`、`TaskNotifier.kt`）；小米国行澎湃 OS 可经 Shizuku 特权通道写入原生超级岛 |
+| 超级岛通知 | HyperOS 灵动岛 / 超级岛风格的任务状态横幅（`HyperIsland.kt` + `HyperIslandNotification.kt`，通过系统通知携带 `miui.focus.*` 扩展由 SystemUI 渲染；系统未放行时仅作普通通知展示，不等同原生超级岛） |
 | NetPen 插件 | 连接电脑/局域网中的 NetPen（`127.0.0.1:8799`）做应用级代理分流 |
 | WorkBuddy 通道 | 以 UI 驱动方式接入 WorkBuddy App 页面（`lib/workbuddy_ui.dart`），不接额外 API |
 | 应用切换守卫 | 任务执行期间检测并拦截被其他 App 抢占后的自动跳转（`lib/app_switch_guard.dart`） |
@@ -74,7 +76,8 @@
 - 无障碍服务仅在你在对话中批准每一步操作后才读取当前屏幕并执行点击/滑动/输入；不开启时其它功能不受影响。
 - 屏幕共享（MediaProjection）仅用于专注模式识别当前屏幕上的题目；截图与识题结果只发送给你配置的模型渠道，不会落盘到公共存储。
 - 本仓库不包含任何 API Key、签名密钥（keystore）、`key.properties` 或 `local.properties`。
-- `.gitignore` 已排除 `build/`、`.dart_tool/`、`android/.gradle/`、`local.properties`、`*.keystore`、`key.properties` 等构建产物和本地敏感文件。
+- 仓库内的源码、测试和文档已做过隐私清理：不含开发者账号、设备序列号、局域网 IP、真实聊天记录或截图。
+- `.gitignore` 已排除 `build/`、`.dart_tool/`、`android/.gradle/`、`local.properties`、`*.keystore`、`key.properties`、`*.apk`、`*.abp`、`*.rpk` 等构建产物和本地敏感文件。
 
 ---
 
@@ -93,21 +96,24 @@
 │       │   ├── WatchMouse.kt                # 腕上触控板（光标 + 18765 HTTP 服务）
 │       │   ├── WatchBandBridge.kt           # 小米穿戴 SDK 手环互联
 │       │   ├── WatchFocusBridge.kt          # 手环快应用专注控制通道
-│       │   ├── HyperIsland.kt               # 超级岛渲染
+│       │   ├── HyperIsland.kt / HyperIslandNotification.kt # 超级岛状态查询与通知扩展
+│       │   ├── ScreenOcr.kt                 # ML Kit 屏幕 OCR（文字回执）
 │       │   ├── TaskNotifier.kt / TaskControlService.kt / ControlActionReceiver.kt
-│       │   ├── KeyStoreCrypto.kt            # Android Keystore 加解密
-│       │   └── ShizukuIslandHelper.kt       # Shizuku 特权通道
+│       │   └── KeyStoreCrypto.kt            # Android Keystore 加解密
 │       ├── res/
-│       └── assets/shizuku.apk               # Shizuku 安装包（超级岛原生写入用，可选）
 │   ├── app/libs/xms-wearable-lib_1.4_release.aar  # 小米穿戴开放 SDK（第三方）
 │   ├── app/proguard-rules.pro        # 保留 ML Kit ComponentRegistrar 的构造器（R8 full mode 防裁）
 │   └── app/build.gradle.kts
 ├── assets/app_icon.png              # 1024×1024 图标
-├── astrobox-bridge/                 # AstroBox 手环联动插件（Rust / WASM）
+├── astrobox-bridge/                 # AstroBox 手环联动插件（Rust / WASM，v1.3.7）
 │   ├── src/lib.rs
 │   ├── wit/                         # AstroBox 插件 WIT 接口
 │   ├── manifest.json
 │   └── Cargo.toml
+├── watch-app/                       # 手环快应用（Vela / 小米手环 9 Pro，v1.2.5）
+│   ├── src/pages/index/index.ux     # 腕上助手界面（消息、专注控制、腕上鼠标）
+│   ├── src/manifest.json
+│   └── package.json
 ├── lib/
 │   ├── main.dart                    # 入口、MaterialApp、主题与字号
 │   ├── theme.dart                   # M3 主题（纯白 / 纯黑）
@@ -117,7 +123,9 @@
 │   ├── tools.dart                   # 内置工具定义与本地执行
 │   ├── phone_control.dart           # 无障碍屏幕操作 MethodChannel 封装
 │   ├── skills.dart                  # 技能宏
-│   ├── app_switch_guard.dart        # 应用切换守卫
+│   ├── app_switch_guard.dart        # 应用切换守卫 / 打开应用提取与别名匹配
+│   ├── permission_policy.dart       # 三档权限、手机操控确认、6 套预设
+│   ├── ocr_receipt.dart             # 纯文本模型的 OCR 文字回执
 │   ├── watch_mouse.dart             # 腕上触控板封装
 │   ├── astrobox_bridge.dart         # AstroBox 插件桥接（127.0.0.1:42873）
 │   ├── focus_mode_bridge.dart       # 专注模式通道
@@ -126,7 +134,7 @@
 │   ├── plugins/netpen_plugin.dart   # NetPen 插件桥接（127.0.0.1:8799）
 │   ├── pages/                       # 聊天页、设置页、会话抽屉、记忆页、技能页等
 │   └── widgets/                     # Markdown 渲染、消息项、审批面板、输入区、专注卡片
-├── test/                            # 单元测试（API、DSL、安全、出牌决策等）
+├── test/                            # 单元测试（权限策略、应用切换、DSL、安全、OCR 回执、手环同步等 133 项）
 ├── pubspec.yaml
 └── README.md
 ```
@@ -197,8 +205,6 @@ flutter build apk --release --split-per-abi   # 按 ABI 拆分，ARM64 体积更
 ## 六、致谢与第三方组件
 
 - 小米穿戴第三方 App 能力开放 SDK（`xms-wearable-lib_1.4_release.aar`），版权归小米所有，仅用于手环互联
-- [Shizuku](https://shizuku.rikka.app/)（`dev.rikka.shizuku:api` / `provider`，Apache-2.0）及其安装包
-- [hyperisland_kit](https://github.com/d4viddf/HyperIslandToolKit)（小米超级岛 JSON 模板）
 - Google ML Kit Text Recognition（中英文）
 - AstroBox API Level 4 WIT 接口定义（`astrobox-bridge/wit/`）
 

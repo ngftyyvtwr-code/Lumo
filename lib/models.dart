@@ -102,12 +102,20 @@ class ChatSession {
   DateTime updatedAt;
   List<ChatMessage> messages;
 
+  /// 本次对话的权限档覆盖：'' = 跟随「新对话默认」；否则 readonly / workspace / full
+  String permissionMode;
+
+  /// 本次对话的预设：standard / chat / ptc / minimal / creative / companion
+  String preset;
+
   ChatSession({
     required this.id,
     this.title = '新对话',
     this.pinned = false,
     DateTime? updatedAt,
     List<ChatMessage>? messages,
+    this.permissionMode = '',
+    this.preset = 'standard',
   })  : updatedAt = updatedAt ?? DateTime.now(),
         messages = messages ?? <ChatMessage>[];
 
@@ -117,6 +125,8 @@ class ChatSession {
         'pinned': pinned,
         'updatedAt': updatedAt.toIso8601String(),
         'messages': messages.map((m) => m.toJson()).toList(),
+        if (permissionMode.isNotEmpty) 'permissionMode': permissionMode,
+        if (preset != 'standard') 'preset': preset,
       };
 
   factory ChatSession.fromJson(Map<String, dynamic> j) => ChatSession(
@@ -129,6 +139,8 @@ class ChatSession {
             .map((e) =>
                 ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
+        permissionMode: (j['permissionMode'] ?? '') as String,
+        preset: (j['preset'] ?? 'standard') as String,
       );
 }
 

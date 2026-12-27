@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.log('watch_mouse app created')
+  },
+  onDestroy() {
+    console.log('watch_mouse app destroyed')
+  }
+}
+</script>

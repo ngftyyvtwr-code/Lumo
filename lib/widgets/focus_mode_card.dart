@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../focus_mode_bridge.dart';
@@ -18,6 +20,9 @@ class _FocusModeCardState extends State<FocusModeCard>
     with WidgetsBindingObserver {
   bool _busy = false;
   bool _running = false;
+  bool _paused = false;
+  bool _refreshing = false;
+  Timer? _timer;
   String _status = '专注模式已关闭';
   String _islandStatus = '正在检测小米超级岛…';
   bool _needsNotificationPermission = false;
@@ -31,24 +36,51 @@ class _FocusModeCardState extends State<FocusModeCard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _activate();
+  }
+
+  void _activate() {
+    _timer?.cancel();
     _refreshStatus();
+    _timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!_busy) _refreshStatus(quick: true);
+    });
   }
 
   @override
   void dispose() {
+    _timer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_busy) _refreshStatus();
+    if (state == AppLifecycleState.resumed) {
+      _activate();
+    } else {
+      _timer?.cancel();
+    }
   }
 
-  Future<void> _refreshStatus() async {
+  Future<void> _refreshStatus({bool quick = false}) async {
+    if (_refreshing || _busy) return;
+    _refreshing = true;
     try {
       final running = await FocusModeBridge.isRunning();
       final paused = running && await FocusModeBridge.isPaused();
+      final delivery = running && !paused ? await FocusModeBridge.deliveryStatus() : '';
+      if (!mounted || _busy) return;
+      final status = !running
+          ? (_hasModel ? '专注模式已关闭' : '先配置一个模型渠道和 API Key')
+          : paused ? '已暂停识别，可从手机或手环继续'
+          : delivery.isNotEmpty ? delivery : '正在识别，回答将发到手环';
+      if (quick) {
+        if (running != _running || paused != _paused || status != _status) {
+          setState(() { _running = running; _paused = paused; _status = status; });
+        }
+        return;
+      }
       final island = await FocusModeBridge.getIslandStatus();
       final protocol = island['protocolVersion'] as int? ?? 0;
       final supported = island['islandSupported'] == true;
@@ -69,11 +101,8 @@ class _FocusModeCardState extends State<FocusModeCard>
                 : !focusPermission
                     ? '超级岛：设备支持，但 Lumo 尚未获得焦点通知权限'
                     : '超级岛：已就绪，专注模式运行状态会显示在岛上';
-        _status = running
-            ? paused
-                ? '已从手环暂停识别；可从手环继续'
-                : '正在只读识别屏幕；识别出的题目答案只发送到手环'
-            : (_hasModel ? '专注模式已关闭' : '先配置一个模型渠道和 API Key');
+        _paused = paused;
+        _status = status;
       });
     } catch (_) {
       if (!mounted) return;
@@ -82,6 +111,21 @@ class _FocusModeCardState extends State<FocusModeCard>
         _islandStatus = '超级岛状态暂不可读';
         _status = '当前设备暂不支持屏幕读取';
       });
+    } finally { _refreshing = false; }
+  }
+
+  Future<void> _pauseOrResume() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await FocusModeBridge.setPaused(!_paused);
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('操作失败，请刷新专注状态')));
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        await _refreshStatus(quick: true);
+      }
     }
   }
 
@@ -109,6 +153,10 @@ class _FocusModeCardState extends State<FocusModeCard>
 
   Future<void> _setRunning(bool enabled) async {
     if (_busy) return;
+    if (enabled && !widget.store.watchAutoSync) {
+      setState(() => _status = '请先打开下方的手环消息同步');
+      return;
+    }
     if (enabled && !_hasModel) {
       setState(() => _status = '先配置一个模型渠道和 API Key');
       return;
@@ -145,14 +193,15 @@ class _FocusModeCardState extends State<FocusModeCard>
         running = await FocusModeBridge.isRunning();
       }
       final paused = running && await FocusModeBridge.isPaused();
+      final info = await FocusModeBridge.deliveryStatus();
       if (!mounted) return;
       setState(() {
         _running = running;
+        _paused = paused;
         _status = running
-            ? paused
-                ? '已从手环暂停识别；可从手环继续'
-                : '正在只读识别屏幕；识别出的题目答案只发送到手环'
-            : '未能启动屏幕读取，请重新开启';
+            ? paused ? '已暂停识别，可从手机或手环继续'
+                : info.isNotEmpty ? info : '正在识别，回答将发到手环'
+            : info.isNotEmpty ? info : '未能启动屏幕读取，请重新开启';
       });
     } catch (_) {
       if (!mounted) return;
@@ -185,6 +234,8 @@ class _FocusModeCardState extends State<FocusModeCard>
                       style: TextStyle(
                           fontSize: 13.5, fontWeight: FontWeight.w600)),
                 ),
+                if (_running && !_busy)
+                  TextButton(onPressed: _pauseOrResume, child: Text(_paused ? '继续识别' : '暂停识别')),
                 if (_busy)
                   const SizedBox(
                     width: 18,
@@ -246,7 +297,7 @@ class _FocusModeCardState extends State<FocusModeCard>
             Padding(
               padding: const EdgeInsets.only(left: 28, right: 4),
               child: Text(
-                '只读屏幕，不点击、不输入、不显示手机端答案；截图与 OCR 文字不保存。屏幕文字发给当前模型渠道，答案经 AstroBox 发到手环；运行中可从手环暂停或继续。',
+                '手环连接后，应用将识别到的问题发给当前模型，回答经 AstroBox 发送。断开手环或关闭消息同步后暂停识别，系统屏幕共享仍会保持，直至关闭专注模式。',
                 style: TextStyle(
                   fontSize: 11.5,
                   height: 1.45,

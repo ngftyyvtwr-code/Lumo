@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../api.dart';
@@ -5,12 +7,14 @@ import '../astrobox_bridge.dart';
 import '../models.dart';
 import '../phone_control.dart';
 import '../permission_guide.dart';
+import '../permission_policy.dart';
 import '../store.dart';
 import '../tools.dart';
 import '../watch_mouse.dart';
 import '../widgets/focus_mode_card.dart';
 import 'workbuddy_page.dart';
 import 'skydive_console.dart';
+import 'permission_page.dart';
 
 class SettingsPage extends StatelessWidget {
   final AppStore store;
@@ -257,6 +261,25 @@ class SettingsPage extends StatelessWidget {
               Card(
                 child: Column(
                   children: [
+                    ListTile(
+                      dense: true,
+                      onTap: () async {
+                        await Navigator.of(context).push(MaterialPageRoute(
+                            builder: (_) => PermissionPage(store: store)));
+                      },
+                      leading: Icon(Icons.verified_user_outlined,
+                          size: 20, color: scheme.primary),
+                      title: const Text('权限（执行命令、修改文件前要不要先问你）',
+                          style: TextStyle(fontSize: 13.5)),
+                      subtitle: Text(
+                        '新对话默认：${permTitle(store.permissionMode)} · 手机操控确认：${phoneConfirmTitle(store.phoneConfirm)}'
+                        ' · 访问手机文件：${store.fileAccessEnabled ? "开" : "关"}',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      trailing: Icon(Icons.chevron_right_rounded,
+                          color: scheme.onSurfaceVariant),
+                    ),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     SwitchListTile(
                       dense: true,
                       value: store.autoApproveAllTools,
@@ -459,56 +482,15 @@ class SettingsPage extends StatelessWidget {
                     SwitchListTile(
                       dense: true,
                       value: store.floatingOverlayEnabled,
-                      onChanged: store.setFloatingOverlayEnabled,
-                      secondary: Icon(Icons.picture_in_picture_alt_outlined,
-                          size: 20,
-                          color: store.floatingOverlayEnabled
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant),
-                      title: const Text('灵动岛 / 超级岛',
-                          style: TextStyle(fontSize: 13.5)),
-                      subtitle: const Text(
-                          '任务运行时顶部实时显示进度与计时；小米澎湃OS 原生灵动岛已就绪时走系统原生岛，其余自动用挖孔处纯黑胶囊悬浮岛兜底，绝不双开也不消失',
-                          style: TextStyle(fontSize: 11.5)),
+                      onChanged: (v) async {
+                        store.setFloatingOverlayEnabled(v);
+                        await PhoneControl.setNativeIslandEnabled(v);
+                      },
+                      secondary: const Icon(Icons.notifications_active_outlined),
+                      title: const Text('小米系统超级岛'),
+                      subtitle: const Text('任务进度、暂停与结果交给系统通知处理。系统决定是否上岛，Lumo 不绘制顶部悬浮窗。'),
                     ),
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                    ListTile(
-                      dense: true,
-                      leading: Icon(Icons.visibility_outlined,
-                          size: 20, color: scheme.primary),
-                      title: const Text('预览灵动岛效果',
-                          style: TextStyle(fontSize: 13.5)),
-                      subtitle: const Text(
-                          '立即弹出灵动岛预览：展开大岛、摘要小岛、完成结果岛（小米原生岛权限已开时直接预览系统原生岛）',
-                          style: TextStyle(fontSize: 11.5)),
-                      trailing: const Icon(Icons.chevron_right, size: 18),
-                      onTap: () => _previewIslandSheet(context, store),
-                    ),
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                    const _HyperIslandPanel(),
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                    ListTile(
-                      dense: true,
-                      leading: Icon(Icons.layers_outlined,
-                          size: 20, color: scheme.onSurfaceVariant),
-                      title: const Text('悬浮窗权限检查 / 去授权',
-                          style: TextStyle(fontSize: 13.5)),
-                      subtitle: const Text('检查当前系统悬浮窗授权状态；未授权点右侧按钮去开启',
-                          style: TextStyle(fontSize: 11.5)),
-                      trailing: TextButton(
-                        onPressed: () async {
-                          var ok = await PhoneControl.overlayPermission();
-                          if (!ok) {
-                            ok = await PhoneControl.requestOverlayPermission();
-                          }
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                              content: Text(ok
-                                  ? '悬浮窗权限已开启，运行任务时会自动显示控制胶囊'
-                                  : '暂未开启悬浮窗权限：可在系统设置「应用管理 → Lumo → 显示在其他应用上层」手动开启')));
-                        },
-                        child: const Text('检查/授权'),
-                      ),
-                    ),
+                    if (store.floatingOverlayEnabled) const _HyperIslandPanel(),
                     const Divider(height: 1, indent: 16, endIndent: 16),
                     ListTile(
                       dense: true,
@@ -543,7 +525,7 @@ class SettingsPage extends StatelessWidget {
               ),
               _sectionTitle(context, '屏幕操作（无障碍）'),
               _AccessibilityCard(store: store),
-              _sectionTitle(context, '手表鼠标（腕上触控板）'),
+              _sectionTitle(context, '手表与手环'),
               const _WatchMouseCard(),
               _sectionTitle(context, '专注模式（识题 → 手环答案）'),
               FocusModeCard(store: store),
@@ -613,12 +595,14 @@ class SettingsPage extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Lumo 1.8.5',
-                          style: TextStyle(
-                              fontSize: 14, fontWeight: FontWeight.w700)),
+                      FutureBuilder<String>(
+                        future: PhoneControl.versionName,
+                        builder: (_, version) => Text('Lumo ${version.data ?? ''}'.trim(),
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                      ),
                       const SizedBox(height: 6),
                       Text(
-                        '一个 Flutter 写的手机端 Agent 客户端，对标 DSH Go 的形态：会话、流式对话、工具调用审批、模型渠道与主机切换、深浅色主题、无障碍屏幕操作。',
+                        '在手机上与 AI 对话、管理模型渠道和审批操作，也可以把回答同步到手环。',
                         style: TextStyle(
                             fontSize: 12.5,
                             height: 1.6,
@@ -706,366 +690,66 @@ String _channelKeyTail(ModelChannel c) {
   return 'Key 尾号 $tail';
 }
 
-Future<void> _previewIslandSheet(BuildContext context, AppStore store) async {
-  final st = await PhoneControl.hyperIslandStatus();
-  final usingNative = st['usingNative'] == true;
-  if (!usingNative) {
-    var ok = await PhoneControl.overlayPermission();
-    if (!ok) {
-      ok = await PhoneControl.requestOverlayPermission();
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('未开启系统原生超级岛权限时需要悬浮窗权限显示纯黑胶囊；可稍后在系统设置开启悬浮窗')));
-      }
-      if (!ok) return;
-    }
-  }
-  if (!store.floatingOverlayEnabled) {
-    store.setFloatingOverlayEnabled(true);
-  }
-  if (!context.mounted) return;
-  showModalBottomSheet<void>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    builder: (ctx) => Container(
-      margin: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Theme.of(ctx).colorScheme.surface,
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 16, 16, 6),
-              child: Text('小米超级岛 · 灵动岛预览',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-            ),
-            ListTile(
-              leading: const Icon(Icons.auto_awesome_rounded),
-              title: const Text('大岛（展开态：贴顶纯黑圆角卡）'),
-              subtitle: const Text('从顶部小胶囊弹性展开，5 秒后自动收回小岛'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                PhoneControl.previewIsland(mode: 'auto');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.circle_outlined),
-              title: const Text('小岛（摘要态：挖孔纯黑胶囊）'),
-              subtitle: const Text('图标 + 计时极简显示，点一下弹性展开大岛'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                PhoneControl.previewIsland(mode: 'compact');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.task_alt_rounded),
-              title: const Text('完成岛（结果摘要 + 复制/打开）'),
-              subtitle: const Text('完成后弹出，点「复制」写入剪贴板自动收起'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                PhoneControl.previewIsland(mode: 'result');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.cell_tower_rounded),
-              title: const Text('原生超级岛直连测试（小米 HyperOS）'),
-              subtitle: const Text('直接向系统原生灵动岛发送测试通知，检验原生上岛是否真实生效'),
-              onTap: () async {
-                Navigator.of(ctx).pop();
-                final st = await PhoneControl.previewHyperIsland(mode: 'nativeTest');
-                if (!context.mounted) return;
-                final sentOk = st['sentOk'] == true;
-                final bypassed = st['shizukuBypassed'] == true;
-                final fallback = st['fallbackFloating'] == true;
-                final msg = sentOk
-                    ? (bypassed
-                        ? '已通过 Shizuku 国行绕过发送到系统原生灵动岛！请查看手机挖孔处。若未显示请确认系统「超级岛/焦点通知」与「悬浮通知」权限已开'
-                        : '已向系统原生灵动岛通道发出通知！请查看手机挖孔处；若未显示，请开启系统「焦点通知/超级岛」权限')
-                    : fallback
-                        ? '原生直发未通过检测，已为你展示悬浮岛预览。可在「小米超级岛」面板检查权限或开启 Shizuku 国行绕过'
-                        : '原生通知已投递（异步），请查看手机顶部挖孔处的系统灵动岛';
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    duration: const Duration(seconds: 6),
-                    content: Text(msg)));
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 class _HyperIslandPanel extends StatefulWidget {
   const _HyperIslandPanel();
-
   @override
   State<_HyperIslandPanel> createState() => _HyperIslandPanelState();
 }
 
-class _HyperIslandPanelState extends State<_HyperIslandPanel>
-    with WidgetsBindingObserver {
-  Map<String, dynamic> _st = <String, dynamic>{};
-  bool _loading = true;
-
+class _HyperIslandPanelState extends State<_HyperIslandPanel> with WidgetsBindingObserver {
+  Map<String,dynamic> status = {};
+  bool testing = false;
+  String receipt = '';
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _refresh();
+    refresh();
   }
-
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refresh();
+    if (state == AppLifecycleState.resumed) refresh();
   }
-
-  Future<void> _refresh() async {
-    final m = await PhoneControl.hyperIslandStatus();
+  Future<void> refresh() async {
+    final data = await PhoneControl.hyperIslandStatus();
+    if (mounted) setState(() => status = data);
+  }
+  Future<void> testIsland() async {
+    setState(() { testing=true; receipt='正在提交系统通知…'; });
+    final data = await PhoneControl.previewHyperIsland(mode:'nativeTest');
     if (!mounted) return;
     setState(() {
-      _st = m;
-      _loading = false;
+      status=data;
+      testing=false;
+      receipt=data['active']==true ? '系统已登记测试通知。请查看屏幕顶部，通知栏有记录不代表已上岛。'
+        : data['sentOk']==true ? '已发送，尚未查到系统活动通知。'
+        : (data['error'] ?? data['modeLabel'] ?? '未能发送测试通知').toString();
     });
   }
-
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final preferred = _st['nativePreferred'] != false;
-    final protoName = (_st['protocolName'] ?? '').toString();
-    final modeLabel = (_st['modeLabel'] ?? '').toString();
-    final usingNative = _st['usingNative'] == true;
-    final isXiaomi = _st['xiaomi'] == true;
-    final isCn = _st['isCnRom'] == true;
-    final shizInstalled = _st['shizukuInstalled'] == true;
-    final shizRunning = _st['shizukuRunning'] == true;
-    final shizGranted = _st['shizukuGranted'] == true;
-    final shizReady = _st['shizukuReady'] == true;
-    final canFocus = _st['canShowFocus'] == true;
-    final notifOk = _st['notificationsGranted'] == true;
-    final bypassOn = _st['shizukuBypassEnabled'] != false;
-
-    final Color statusColor = usingNative ? Colors.green : scheme.tertiary;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SwitchListTile(
-          dense: true,
-          value: preferred,
-          onChanged: (v) async {
-            await PhoneControl.setNativeIslandEnabled(v);
-            await _refresh();
-          },
-          secondary: Icon(Icons.rocket_launch_outlined,
-              size: 20, color: preferred ? scheme.primary : scheme.onSurfaceVariant),
-          title: const Text('小米原生超级岛优先', style: TextStyle(fontSize: 13.5)),
-          subtitle: Text(
-            _loading ? '正在检测系统超级岛支持状态…' : '$modeLabel\n$protoName',
-            style: TextStyle(fontSize: 11.5, color: _loading ? null : statusColor, height: 1.35),
-          ),
-        ),
-        if (isXiaomi || _loading) ...[
-          SwitchListTile(
-            dense: true,
-            value: bypassOn,
-            onChanged: (v) async {
-              await PhoneControl.setShizukuBypassEnabled(v);
-              await _refresh();
-            },
-            secondary: Icon(Icons.shield_outlined, size: 20,
-                color: bypassOn ? scheme.primary : scheme.onSurfaceVariant),
-            title: const Text('Shizuku 国行白名单绕过', style: TextStyle(fontSize: 13.5)),
-            subtitle: Text(
-              shizReady
-                  ? 'Shizuku 已就绪 ✅ 上原生岛时将自动短暂绕过 XMSF 白名单拦截'
-                  : '当前是国行 ROM：${isCn ? "小米限制了未审批应用进入原生灵动岛" : "若为国际版可直接走系统权限"}，开启此绕过可进原生岛',
-              style: const TextStyle(fontSize: 11.5, height: 1.35),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _chip(!notifOk ? '通知权限：未开' : '通知权限：已开', notifOk),
-                _chip(!canFocus ? '焦点/超级岛权限：未开' : '焦点/超级岛权限：已开', canFocus),
-                _chip(
-                  !shizInstalled
-                      ? 'Shizuku：未安装'
-                      : (!shizRunning ? 'Shizuku：未运行' : (!shizGranted ? 'Shizuku：未授权' : 'Shizuku：已就绪')),
-                  shizReady,
-                ),
-              ],
-            ),
-          ),
-          if (shizReady) ...[
-            Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                child: Text(
-                  usingNative
-                      ? '全部就绪！现在跑任务，Lumo的进度会直接显示在你的小米原生灵动岛里。'
-                      : 'Shizuku 已就绪，但上方系统权限（通知 / 焦点通知或超级岛）还没全开，点下方按钮去打开即可上原生岛。',
-                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, height: 1.4),
-                ),
-              ),
-          ] else if (isCn) ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: scheme.tertiaryContainer.withOpacity(0.45),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  '为什么之前在小米灵动岛里看不到？\n'
-                  '国行澎湃 OS 只允许高德、美团等审批过的应用进原生灵动岛，普通应用直接发会被系统拦截。\n'
-                  '按下面步骤 1→2→3 配好 Shizuku（全程在手机上操作，约 2 分钟），再开第 4 步系统权限，就能真正进原生灵动岛。',
-                  style: TextStyle(fontSize: 11.5, color: scheme.onSurface, height: 1.45),
-                ),
-              ),
-            ),
-          ],
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (!shizInstalled)
-                  ElevatedButton.icon(
-                    onPressed: _busy ? null : () => _installShizuku(),
-                    icon: const Icon(Icons.download_rounded, size: 18),
-                    label: Text(_busy ? '正在准备安装包…' : '① 一键安装 Shizuku（已内置 2.5MB 官方包）',
-                        style: const TextStyle(fontSize: 12.5)),
-                  ),
-                if (shizInstalled && !shizRunning) ...[
-                  ElevatedButton.icon(
-                    onPressed: () async {
-                      await PhoneControl.openShizukuApp();
-                    },
-                    icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
-                    label: const Text('② 打开 Shizuku，点「通过无线调试启动」→ 点「启动」',
-                        style: TextStyle(fontSize: 12)),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4, bottom: 4),
-                    child: Text(
-                      '小提示：在 Shizuku 启动页按提示去「开发者选项 → 无线调试」开无线调试并配对即可，手机上就能完成，不用连电脑。启动后回到本页会自动识别。',
-                      style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant, height: 1.35),
-                    ),
-                  ),
-                ],
-                if (shizRunning && !shizGranted)
-                  ElevatedButton.icon(
-                    onPressed: _busy ? null : _requestShizuku,
-                    icon: const Icon(Icons.verified_user_outlined, size: 18),
-                    label: Text(_busy ? '请在弹窗中点击允许…' : '③ 授予Lumo Shizuku 权限',
-                        style: const TextStyle(fontSize: 12.5)),
-                  ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          await PhoneControl.openShizukuFocusSettings();
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                                duration: Duration(seconds: 5),
-                                content: Text('请在打开的页面里开启：① 允许通知 ② 超级岛（或「焦点通知/在状态栏显示」）③ 允许悬浮通知，然后返回这里')));
-                          }
-                        },
-                        icon: const Icon(Icons.settings_suggest_outlined, size: 16),
-                        label: const Text('④ 开系统超级岛/悬浮通知权限', style: TextStyle(fontSize: 11.5)),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    TextButton.icon(
-                      onPressed: _refresh,
-                      icon: const Icon(Icons.refresh_rounded, size: 15),
-                      label: const Text('刷新状态', style: TextStyle(fontSize: 11.5)),
-                    ),
-                  ],
-                ),
-                Text(
-                  '兜底保障：原生岛未就绪时，任务状态会显示在挖孔处的跨 App 悬浮灵动岛上；原生岛一就绪就自动收起悬浮岛，绝不双开、绝不两头空。',
-                  style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant, height: 1.35),
-                ),
-              ],
-            ),
-          ),
-        ] else
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Text(
-              '当前设备非小米澎湃 OS，任务运行时自动在屏幕挖孔处显示小米风跨 App 悬浮灵动岛。',
-              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-            ),
-          ),
-      ],
+    String state(String k) => status[k]==true ? '开启' : '关闭';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+      child: Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        Text(status['modeLabel']?.toString() ?? '正在读取系统能力…',style:Theme.of(context).textTheme.bodyMedium),
+        if(status.isNotEmpty) ...[
+          const SizedBox(height:6),
+          Text("${status['model']} · ${status['os']}\n超级岛特性 ${status['feature']} · 协议 ${status['protocol']} · 焦点权限 ${status['focus']}\n应用通知 ${state('notificationsGranted')} · 任务通知 ${state('control')} · 测试通知 ${state('test')}", style:Theme.of(context).textTheme.bodySmall),
+        ],
+        Wrap(spacing:6,children:[
+          TextButton(onPressed:status['canTest']==true && !testing ? testIsland : null,child:const Text('测试系统超级岛')),
+          TextButton(onPressed:PhoneControl.openAppNotificationSettings,child:const Text('通知设置')),
+          IconButton(onPressed:refresh,tooltip:'刷新检测',icon:const Icon(Icons.refresh,size:18)),
+        ]),
+        if(receipt.isNotEmpty) Text(receipt,style:Theme.of(context).textTheme.bodySmall),
+      ]),
     );
-  }
-
-  bool _busy = false;
-
-  Widget _chip(String label, bool ok) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: ok ? Colors.green.withOpacity(0.12) : Colors.orange.withOpacity(0.14),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(fontSize: 10.5, color: ok ? Colors.green.shade700 : Colors.orange.shade800),
-      ),
-    );
-  }
-
-  Future<void> _installShizuku() async {
-    setState(() => _busy = true);
-    final r = await PhoneControl.installBundledShizuku();
-    if (!mounted) return;
-    setState(() => _busy = false);
-    if (r == 'needInstallPermission') {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          duration: Duration(seconds: 5),
-          content: Text('系统要求先允许「安装未知应用」：已在设置页为Lumo打开该开关，然后按返回键回来再点一次安装')));
-    } else if (r == 'launched') {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          duration: Duration(seconds: 5),
-          content: Text('已弹出 Shizuku 系统安装界面，点「安装」→ 装完点「打开」，按提示无线调试启动它')));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('调起安装失败：$r')));
-    }
-    await _refresh();
-  }
-
-  Future<void> _requestShizuku() async {
-    setState(() => _busy = true);
-    final ok = await PhoneControl.requestShizukuPermission();
-    if (!mounted) return;
-    setState(() => _busy = false);
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(ok ? '✓ Shizuku 授权成功！再点下方「开系统超级岛/悬浮通知权限」完成最后一步即可' : '未获得 Shizuku 授权，请重试并在弹窗点「允许」')));
-    await _refresh();
   }
 }
 
@@ -1426,33 +1110,84 @@ class _AccessibilityCardState extends State<_AccessibilityCard>
   PhoneControlStatus? _status;
   SystemPermStatus? _perms;
   bool _busy = false;
+  bool _refreshing = false;
+  Timer? _timer;
+  int _seq = -1;
+  final List<Timer> _retries = <Timer>[];
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _refresh();
+    PhoneControl.addAccessibilityListener(_onNativeState);
+    _resume();
   }
 
   @override
   void dispose() {
+    _timer?.cancel();
+    _cancelRetries();
+    PhoneControl.removeAccessibilityListener(_onNativeState);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refresh();
+    if (state == AppLifecycleState.resumed) {
+      _resume();
+    } else {
+      _timer?.cancel();
+      _timer = null;
+      _cancelRetries();
+    }
   }
 
-  Future<void> _refresh() async {
-    final s = await PhoneControl.status();
-    final p = await PhoneControl.permissionStatus();
+  void _resume() {
+    _timer?.cancel();
+    _refresh();
+    // 从系统设置返回时，服务绑定可能比 onResume 晚几百毫秒，补几次短延迟刷新兜底
+    _cancelRetries();
+    for (final ms in const [400, 1000, 2200]) {
+      _retries.add(Timer(Duration(milliseconds: ms), _refresh));
+    }
+    // 轻量轮询 + 原生状态推送双保险：系统开关或服务绑定一变，页面 1 秒内跟上
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+  }
+
+  void _cancelRetries() {
+    for (final t in _retries) {
+      t.cancel();
+    }
+    _retries.clear();
+  }
+
+  /// 原生 onServiceConnected / onUnbind 的实时推送
+  void _onNativeState(PhoneControlStatus s) {
     if (!mounted) return;
-    setState(() {
-      _status = s;
-      _perms = p;
-    });
+    if (s.seq > 0 && s.seq < _seq) return; // 丢弃乱序旧状态
+    if (s.seq > 0) _seq = s.seq;
+    setState(() => _status = s);
+    _refresh(skipStatus: true);
+  }
+
+  Future<void> _refresh({bool skipStatus = false}) async {
+    if (_refreshing) return;
+    _refreshing = true;
+    try {
+      final s = skipStatus ? null : await PhoneControl.status();
+      final p = await PhoneControl.permissionStatus();
+      if (!mounted) return;
+      setState(() {
+        if (s != null && (s.seq <= 0 || s.seq >= _seq)) {
+          if (s.seq > 0) _seq = s.seq;
+          _status = s;
+        }
+        _perms = p;
+      });
+    } finally {
+      _refreshing = false;
+    }
   }
 
   Widget _permChip(String label, bool ok) {
@@ -1508,12 +1243,14 @@ class _AccessibilityCardState extends State<_AccessibilityCard>
     final scheme = Theme.of(context).colorScheme;
     final s = _status;
     final ready = s?.ready == true;
-    final enabledOnly = s != null && s.enabled && !s.running;
-    final (label, color) = ready
-        ? ('已开启', const Color(0xFF2E9E6B))
-        : enabledOnly
-            ? ('已勾选，等待连接', const Color(0xFFE08A00))
-            : ('未开启', scheme.error);
+    final enabledOnly = s?.waitingBind == true;
+    final (label, color) = s == null
+        ? ('检测中…', scheme.onSurfaceVariant)
+        : ready
+            ? ('已开启', const Color(0xFF2E9E6B))
+            : enabledOnly
+                ? ('已开启，等待连接…', const Color(0xFFE08A00))
+                : ('未开启', scheme.error);
     return Card(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
@@ -1549,6 +1286,17 @@ class _AccessibilityCardState extends State<_AccessibilityCard>
                   fontSize: 11.5, height: 1.55, color: scheme.onSurfaceVariant),
             ),
             const SizedBox(height: 8),
+            if (enabledOnly) ...[
+              Text(
+                '系统开关已打开，正在等待无障碍服务绑定（通常 1 秒内完成；若长时间停在此状态，请把系统无障碍开关关一次再打开）。',
+                style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.5,
+                    color: const Color(0xFFB36B00),
+                    fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 6),
+            ],
             Text(
               '开启路径：系统设置 → 无障碍 → 已下载的服务（或已安装的服务）→「Lumo · 屏幕操作」。\n如果提示「受限设置」无法开启：应用信息 → 右上角 ⋮ → 允许受限设置，再回来开启。',
               style: TextStyle(
@@ -1571,7 +1319,7 @@ class _AccessibilityCardState extends State<_AccessibilityCard>
                 spacing: 6,
                 runSpacing: 6,
                 children: [
-                  _permChip('无障碍', _perms!.accessibility),
+                  _permChip('无障碍', _status?.ready ?? _perms!.accessibility),
                   _permChip('悬浮窗', _perms!.overlay),
                   _permChip('后台运行', _perms!.battery),
                   _permChip('通知', _perms!.notifications),
@@ -1914,26 +1662,85 @@ class _WatchMouseCard extends StatefulWidget {
   State<_WatchMouseCard> createState() => _WatchMouseCardState();
 }
 
-class _WatchMouseCardState extends State<_WatchMouseCard> {
+class _WatchMouseCardState extends State<_WatchMouseCard> with WidgetsBindingObserver {
   WatchMouseStatus? _st;
   bool _busy = false;
   double _sizeDp = 36;
   double _speed = 1.5;
+  bool _showCode = false;
+  Timer? _timer;
+  bool _refreshing = false;
+  bool _dragging = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _resume();
+  }
+
+  void _resume() {
+    _timer?.cancel();
     _refresh();
+    _timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      _refresh();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _resume();
+    } else {
+      _timer?.cancel();
+      if (_showCode) setState(() => _showCode = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   Future<void> _refresh() async {
+    if (_busy || _refreshing || _dragging) return;
+    _refreshing = true;
     final s = await WatchMouse.status();
+    _refreshing = false;
+    if (!_busy && !_dragging && (s.ok || _st == null)) _apply(s);
+  }
+
+  Future<void> _allowAstro(bool enabled) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final s = await WatchMouse.allowAstroMouse(enabled);
+    if (!mounted) return;
     _apply(s);
+    setState(() => _busy = false);
+    if (enabled && !s.astroMouse) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先打开手环上的 Lumo 快应用')));
+    }
+  }
+
+  Future<void> _cursor(bool visible) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final result = await WatchMouse.setVisible(visible);
+    if (!mounted) return;
+    _apply(result);
+    setState(() => _busy = false);
+    if (visible && !result.visible) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+          result.error.isEmpty ? '请检查无障碍服务' : result.error)));
+    }
   }
 
   void _apply(WatchMouseStatus s) {
     if (!mounted) return;
     setState(() {
+      if (!s.running || s.browserCode != _st?.browserCode) _showCode = false;
       _st = s;
       _sizeDp = s.sizeDp.clamp(20, 72).toDouble();
       _speed = s.speed.clamp(0.4, 4.0).toDouble();
@@ -1955,14 +1762,16 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
   }
 
   Future<void> _openOnBand() async {
+    setState(() => _busy = true);
     final r = await WatchMouse.openOnBand();
     if (!mounted) return;
+    setState(() => _busy = false);
     final ok = r['ok'] == true;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
           content: Text(ok
-              ? '已请求手环打开「腕上鼠标」，请看手腕'
+              ? '已请求手环打开 Lumo，请看手腕'
               : '${r['error'] ?? '打开失败'}')));
     _refresh();
   }
@@ -1991,12 +1800,11 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
             Icon(connected ? Icons.watch_outlined : Icons.watch_off_outlined,
                 size: 17, color: connected ? scheme.primary : scheme.onSurfaceVariant),
             const SizedBox(width: 6),
-            Text('小米手环 9 Pro ·「腕上鼠标」快应用',
+            Expanded(child: Text('小米运动健康直连',
                 style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: scheme.onSurfaceVariant)),
-            const Spacer(),
+                    color: scheme.onSurfaceVariant))),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
               decoration: BoxDecoration(
@@ -2014,20 +1822,55 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
         ),
         const SizedBox(height: 4),
         Text(desc, style: TextStyle(fontSize: 11.5, height: 1.45, color: scheme.onSurfaceVariant)),
-        Align(
+        if (connected) Align(
           alignment: Alignment.centerLeft,
           child: TextButton.icon(
             onPressed: _busy ? null : _openOnBand,
             icon: const Icon(Icons.watch_outlined, size: 18),
-            label: const Text('在手腕上打开「腕上鼠标」', style: TextStyle(fontSize: 12.5)),
+            label: const Text('在手环上打开 Lumo', style: TextStyle(fontSize: 12.5)),
             style: TextButton.styleFrom(
               padding: const EdgeInsets.symmetric(horizontal: 4),
               visualDensity: VisualDensity.compact,
             ),
           ),
+        ) else Wrap(
+          spacing: 4,
+          children: [
+            TextButton.icon(
+              onPressed: _busy ? null : _openMiHealth,
+              icon: Icon(err.contains('未安装') ? Icons.download_outlined : Icons.open_in_new,
+                  size: 16),
+              label: Text(err.contains('未安装') ? '去安装小米运动健康' : '打开小米运动健康',
+                  style: const TextStyle(fontSize: 12)),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _busy ? null : _refresh,
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('重新检测', style: TextStyle(fontSize: 12)),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+          ],
         ),
       ],
     );
+  }
+
+  Future<void> _openMiHealth() async {
+    final msg = await WatchMouse.openBandInstallGuide();
+    if (!mounted) return;
+    if (msg.isNotEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    }
+    _refresh();
   }
 
   @override
@@ -2051,24 +1894,48 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
                 style: TextStyle(fontSize: 13.5)),
             subtitle: Text(
               running
-                  ? '已开启：小米手环 9 Pro 打开「腕上鼠标」快应用直连；或手表浏览器打开下方地址（滑动=移动光标，轻点=左键，按住=长按）'
-                  : '把手机变成被手表遥控的鼠标：小米手环 9 Pro 快应用 / 手表浏览器打开手机给出的网页，就能移动光标、点击、长按、返回',
+                  ? '启动时隐藏光标。移动或点击时显示，闲置 15 秒后自动隐藏。'
+                  : '通过手环快应用或同一 Wi-Fi 下的手表浏览器操作手机。',
               style: const TextStyle(fontSize: 11.5),
             ),
           ),
           if (running) ...[
             const Divider(height: 1, indent: 16, endIndent: 16),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-              child: _bandSection(scheme, st),
+            ListTile(
+              dense: true,
+              leading: Icon(st?.visible == true ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 20),
+              title: Text(st?.visible == true ? '光标已显示' : '光标已隐藏'),
+              trailing: TextButton(
+                onPressed: _busy ? null : () => _cursor(st?.visible != true),
+                child: Text(st?.visible == true ? '隐藏光标' : '显示光标'),
+              ),
             ),
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            SwitchListTile(
+              dense: true,
+              title: const Text('通过 AstroBox 使用腕上鼠标', style: TextStyle(fontSize: 13.5)),
+              subtitle: Text(st?.astroMouse == true
+                 ? '已允许本次操作，闲置 1 分钟或断开后自动关闭。'
+                 : st?.astroConnected != true ? '请先在 AstroBox 中连接手环。'
+                 : st?.astroUpdated != true ? '请更新「Lumo 手环联动」插件至 1.3.0。'
+                 : st?.astroActive != true ? '打开手环上的 Lumo 快应用，等待连接。'
+                 : '手环已回应，开启后可用手环控制手机。',
+                 style: const TextStyle(fontSize: 11.5)),
+              value: st?.astroMouse == true,
+              onChanged: !_busy && st?.astroActive == true && st?.astroUpdated == true ? _allowAstro : null,
+            ),
+            if (st?.bandStarted == true || st?.astroConnected != true)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                child: _bandSection(scheme, st),
+              ),
             const Divider(height: 1, indent: 16, endIndent: 16),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('手表浏览器打开（需与手机同一 Wi-Fi / 热点）',
+                  Text('手表浏览器（与手机连接同一 Wi-Fi）',
                       style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -2091,10 +1958,14 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
                         style: TextStyle(
                             fontSize: 12, color: scheme.onSurfaceVariant)),
                   const SizedBox(height: 2),
-                  Text(
-                      '接口：POST /cmd  {op: move|click|longpress|dblclick|scroll|back|home|recents|show|hide}  ·  端口 ${st?.port ?? 18765}',
-                      style: TextStyle(
-                          fontSize: 10.5, color: scheme.onSurfaceVariant)),
+                  TextButton.icon(
+                    onPressed: st == null || st.browserCode.isEmpty ? null
+                        : () => setState(() => _showCode = !_showCode),
+                    icon: Icon(_showCode ? Icons.visibility_off_outlined : Icons.lock_outline, size: 16),
+                    label: Text(_showCode ? '本次配对码  ${st?.browserCode}' : '查看浏览器配对码'),
+                  ),
+                  const Text('打开上方地址并输入配对码。重启服务后配对码会更新。',
+                      style: TextStyle(fontSize: 11.5)),
                 ],
               ),
             ),
@@ -2121,7 +1992,9 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
                     divisions: 26,
                     label: '${_sizeDp.round()} dp',
                     onChanged: (v) => setState(() => _sizeDp = v),
+                    onChangeStart: (_) => _dragging = true,
                     onChangeEnd: (v) async {
+                      _dragging = false;
                       final s = await WatchMouse.config(sizeDp: v);
                       _apply(s);
                     },
@@ -2145,7 +2018,9 @@ class _WatchMouseCardState extends State<_WatchMouseCard> {
                     label: '${_speed.toStringAsFixed(1)}×',
                     onChanged: (v) => setState(
                         () => _speed = double.parse(v.toStringAsFixed(1))),
+                    onChangeStart: (_) => _dragging = true,
                     onChangeEnd: (v) async {
+                      _dragging = false;
                       final s = await WatchMouse.config(speed: v);
                       _apply(s);
                     },
@@ -2168,30 +2043,62 @@ class _WatchSyncCard extends StatefulWidget {
   State<_WatchSyncCard> createState() => _WatchSyncCardState();
 }
 
-class _WatchSyncCardState extends State<_WatchSyncCard> {
+class _WatchSyncCardState extends State<_WatchSyncCard> with WidgetsBindingObserver {
+  bool _connected = false;
   String _status = '正在检测 AstroBox…';
+
+  Future<void> _openBridge() async {
+    final result = await PhoneControl.openVerified('moe.astralsight.astrobox');
+    if (mounted && result['ok'] != true) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(result['error']?.toString() ?? '请手动打开 AstroBox')));
+    }
+  }
   bool _busy = false;
+  bool _checking = false;
+  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _resume();
+  }
+
+  void _resume() {
+    _timer?.cancel();
     _check();
+    _timer = Timer.periodic(const Duration(seconds: 4), (_) => _check());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) { _resume(); } else { _timer?.cancel(); }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   Future<void> _check() async {
-    if (!mounted) return;
-    setState(() => _status = '正在检测 AstroBox…');
+    if (!mounted || _checking) return;
+    setState(() => _checking = true);
     try {
       final result = await AstroBoxBridge.check();
-      if (!mounted) return;
-      setState(() {
-        _status = result.devices.isEmpty
-            ? 'AstroBox 已就绪，暂未检测到已连接手环'
-            : '已连接：${result.devices.join('、')}';
+      if (mounted) setState(() {
+        _connected = result.devices.isNotEmpty;
+        _status = result.label;
       });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _status = '未检测到 AstroBox（需在 AstroBox 安装「Lumo 手环联动」插件）');
+    } catch (e) {
+      if (mounted) setState(() {
+        _connected = false;
+        _status = '$e';
+      });
+    } finally {
+      if (mounted) setState(() => _checking = false);
     }
   }
 
@@ -2199,16 +2106,16 @@ class _WatchSyncCardState extends State<_WatchSyncCard> {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      await AstroBoxBridge.sendNotification('Lumo 与手机连接正常。');
+      await AstroBoxBridge.sendNotification('这是一条来自 Lumo 的手环测试通知。');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('测试通知已交给 AstroBox，请查看手环。')));
+          const SnackBar(content: Text('已交给 AstroBox，请在手环上确认。')));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('发送失败：$e')));
+          .showSnackBar(SnackBar(content: Text('发送未确认 · $e')));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) { setState(() => _busy = false); _check(); }
     }
   }
 
@@ -2233,28 +2140,33 @@ class _WatchSyncCardState extends State<_WatchSyncCard> {
                     style: TextStyle(fontSize: 13.5)),
                 subtitle: Text(
                   on
-                      ? '已开启：任务完成后的最终回答会同步到手环（专注模式答案也会发到手环）'
-                      : '已关闭：不同步到手环',
+                      ? '同步助手回复和专注模式答案'
+                      : '自动同步已关闭，专注模式暂不识别',
                   style: const TextStyle(fontSize: 11.5),
                 ),
               ),
               const Divider(height: 1, indent: 16, endIndent: 16),
               ListTile(
                 dense: true,
-                leading: Icon(Icons.sync_outlined,
-                    size: 20, color: scheme.onSurfaceVariant),
+                leading: IconButton(tooltip: '刷新连接', onPressed: _checking ? null : _check,
+                    icon: Icon(_checking ? Icons.sync : Icons.refresh, size: 20)),
                 title: const Text('AstroBox 连接状态',
                     style: TextStyle(fontSize: 13.5)),
                 subtitle: Text(_status, style: const TextStyle(fontSize: 11.5)),
+                isThreeLine: true,
                 trailing: TextButton(
-                  onPressed: _busy ? null : _test,
-                  child: const Text('测试通知'),
+                  style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 5),minimumSize: const Size(40,42)),
+                  onPressed: _busy ? null : (_connected ? _test : _openBridge),
+                  child: Text(_connected ? '测试通知' : '打开 AstroBox'),
                 ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                 child: Text(
-                  '需在 AstroBox 中启用「Lumo 手环联动」插件。开启后：助手回复、专注模式识题答案会发到手环；手环可暂停/继续专注识别。',
+                  [
+                     '在 AstroBox 中启用「Lumo 手环联动」插件。打开手环快应用后，可暂停或继续专注模式。',
+                     if (AstroBoxBridge.lastDelivery.isNotEmpty) AstroBoxBridge.lastDelivery,
+                   ].join('\n'),
                   style: TextStyle(
                       fontSize: 11.5,
                       height: 1.4,

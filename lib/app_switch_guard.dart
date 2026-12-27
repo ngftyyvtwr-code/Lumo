@@ -21,7 +21,125 @@ const Map<String, List<String>> _appAliases = {
   '小红书': ['小红书', 'xingin', 'xhs'],
   '网易云音乐': ['网易云', 'music', 'netease'],
   '音乐': ['音乐', 'music'],
+  'wps': ['wps', 'kingsoft', 'moffice'],
+  'b站': ['bilibili', '哔哩哔哩', 'bili'],
+  '哔哩哔哩': ['bilibili', '哔哩哔哩', 'bili'],
+  'bilibili': ['bilibili', '哔哩哔哩', 'bili'],
+  '高德': ['高德', 'amap', 'autonavi'],
+  '高德地图': ['高德', 'amap', 'autonavi'],
+  '支付宝': ['支付宝', 'alipay'],
+  '快手': ['快手', 'kuaishou'],
+  '美团': ['美团', 'meituan'],
+  '拼多多': ['拼多多', 'pinduoduo', 'pdd'],
+  '微博': ['微博', 'weibo'],
+  '知乎': ['知乎', 'zhihu'],
+  '钉钉': ['钉钉', 'dingtalk'],
+  '夸克': ['夸克', 'quark'],
+  '爱奇艺': ['爱奇艺', 'iqiyi'],
+  '腾讯视频': ['腾讯视频', 'qqlive'],
+  '优酷': ['优酷', 'youku'],
+  'qq音乐': ['qq音乐', 'qqmusic'],
+  '酷狗音乐': ['酷狗', 'kugou'],
+  '百度': ['百度', 'baidu'],
+  '闲鱼': ['闲鱼', 'goofish', 'xianyu'],
+  '京东': ['京东', 'jd'],
+  '饿了么': ['饿了么', 'eleme'],
+  '日历': ['日历', 'calendar'],
+  '计算器': ['计算器', 'calculator'],
+  '时钟': ['时钟', 'clock', 'deskclock'],
+  '联系人': ['联系人', '通讯录', 'contacts'],
+  '电话': ['电话', '拨号', 'dialer'],
+  '短信': ['短信', 'messaging', 'mms'],
+  '文件管理': ['文件管理', 'filemanager', 'documentsui'],
 };
+
+/// 从用户原话里提取「打开 / 启动 / 进入 XX」中的 XX（用户口头点名的应用名，用来提示模型直接去试）。
+/// 例：「帮我打开一下高德」→「高德」；「打开 WPS 吧」→「WPS」；「打开学习通做作业」→「学习通」。
+/// 没提打开请求、或宾语是泛称（软件/应用/文件…）时返回 null。
+String? extractOpenRequestApp(String userText) {
+  final text = userText.trim();
+  if (text.isEmpty) return null;
+  final re = RegExp(
+    r'(?:打开|启动|进入|开启|开一下|点开|切到|切换到|回到|运行)\s*(?:一下|下|那个|这个)?\s*[「『“"《]?([A-Za-z0-9\u4e00-\u9fff_.\-]{2,20})',
+  );
+  final m = re.firstMatch(text);
+  if (m == null) return null;
+  var s = m.group(1) ?? '';
+  // 截断后面的动作描述：「打开抖音刷视频」→「抖音」，「打开QQ音乐听歌」→「QQ音乐」
+  s = s.replaceFirst(
+      RegExp(r'(?:并|然后|再|帮我|帮忙|刷|搜|查|听|玩|买|继续|完成|做|看看|看一?下).*$'), '');
+  // 「打开设置里的蓝牙」→「设置」；截完太短（如「我的世界」只剩「我」）就保留原样
+  final cut = s.replaceFirst(RegExp(r'(?:里面|里的|里|中的|的).*$'), '');
+  if (cut.length >= 2) s = cut;
+  // 去掉常见语气词/泛称尾巴
+  const tail = r'(?:这个|那个|一下|软件|应用|app|吧|呗|啊|呀|谢谢|给我|看看|里|里面|界面|页面|的)$';
+  var prev = '';
+  while (s != prev) {
+    prev = s;
+    s = s.replaceFirst(RegExp(tail, caseSensitive: false), '');
+  }
+  s = s.replaceAll(RegExp(r'[，。,.!！?？;；:：]+$'), '').trim();
+  if (s.length < 2) return null;
+  const stop = <String>{
+    '文件', '图片', '照片', '链接', '网页', '网址', '开关', '通知', '蓝牙', 'wifi', 'wi-fi',
+    '热点', '权限', '定位', '声音', '音量', '手电筒', '录音', '视频', '题目', '作业', '练习',
+    '答案', '聊天', '摄像头', '麦克风', '输入法', '键盘',
+    '一个', '一款', '这款', '那个', '这个', '它',
+  };
+  if (stop.contains(s.toLowerCase())) return null;
+  return s;
+}
+
+/// label 片段是否出现在用户文本里（≥2 个汉字，或 ≥3 个字母数字）：
+/// 「打开高德」匹配「高德地图」、「打开WPS」匹配「WPS Office」。
+bool _labelPartMentioned(String text, String lb) {
+  if (lb.length < 2) return false;
+  final cjk = RegExp(r'[\u4e00-\u9fff]');
+  for (var len = lb.length; len >= 2; len--) {
+    for (var i = 0; i + len <= lb.length; i++) {
+      final sub = lb.substring(i, i + len).trim();
+      if (sub.length < 2) continue;
+      if (cjk.hasMatch(sub)) {
+        if (text.contains(sub)) return true;
+      } else {
+        final compact = sub.replaceAll(RegExp(r'[\s._\-]'), '');
+        if (compact.length >= 3 && text.contains(compact)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// 提示词用：用户文本里是否**明确点名**了某个常见 App（只认强别名，避免「设置」「音乐」「地图」这类
+/// 普通词被误判）。返回该 App 的别名 key（如「学习通」），没点名返回 null。
+String? detectExplicitAppMention(String userText) {
+  final text = userText.toLowerCase();
+  if (text.isEmpty) return null;
+  const strong = <String, List<String>>{
+    '学习通': ['学习通', '超星'],
+    '微信': ['微信'],
+    'qq': ['qq'],
+    '豆包': ['豆包'],
+    '欢乐斗地主': ['欢乐斗地主'],
+    '斗地主': ['斗地主'],
+    '淘宝': ['淘宝'],
+    '抖音': ['抖音'],
+    '小红书': ['小红书'],
+    '网易云音乐': ['网易云音乐', '网易云'],
+    '浏览器': ['浏览器'],
+  };
+  for (final e in strong.entries) {
+    for (final a in e.value) {
+      if (a == 'qq') {
+        // 「qq」必须是独立词，避免命中英文单词内部
+        if (RegExp(r'(?<![a-z])qq(?![a-z])').hasMatch(text)) return e.key;
+      } else if (text.contains(a)) {
+        return e.key;
+      }
+    }
+  }
+  return null;
+}
 
 /// 判断目标 App 是否出现在用户任务文本里
 bool isAppMentionedByUser(String userText, String label, String pkg) {
@@ -39,6 +157,9 @@ bool isAppMentionedByUser(String userText, String label, String pkg) {
 
   // label 本身（长度 ≥ 2）直接出现
   if (lb.length >= 2 && text.contains(lb)) return true;
+
+  // label 片段（简称/口语）出现：如「打开高德」→「高德地图」，「打开WPS」→「WPS Office」
+  if (_labelPartMentioned(text, lb)) return true;
 
   // 别名表映射
   for (final entry in _appAliases.entries) {
@@ -80,7 +201,11 @@ String? evaluateAppJump({
     final mentionsChaoxing = text.contains('学习通') ||
         text.contains('超星') ||
         text.contains('chaoxing');
-    if (!mentionsChaoxing) {
+    // 用户刚在学习通里 / 刚从学习通切回 Lumo（用户连续追问「作答」「继续」「为什么被拦」时
+    // 原话可能只写了「作答」不再重复「学习通」）：放行切回，避免把任务卡死在 Lumo 里。
+    final justUsedChaoxing = lastExternalPkg == 'com.chaoxing.mobile' ||
+        recentExternalPkgs.contains('com.chaoxing.mobile');
+    if (!mentionsChaoxing && !justUsedChaoxing) {
       final goLast = lastExternalPkg.isNotEmpty
           ? '若用户指的是「发截图给他那个 / 刚才那个 App」，请执行 open "$lastExternalPkg"（${lastExternalLabel.isEmpty ? lastExternalPkg : lastExternalLabel}）。'
           : '请先查看用户指定的应用或根据图片作答。';
@@ -118,7 +243,7 @@ String? evaluateAppJump({
       : '';
   return '已拦截跳转到「$label」（$pkg）：用户本次指令中没有要求打开这个应用，为防止乱切软件已阻止。'
       '请不要自作主张打开无关 App。若用户发了题目/练习截图，请直接根据图片作答并 done；若需看当前屏幕请先 shot；'
-      '若用户指定了其他应用请 open 用户指定的名称。$backHint';
+      '若用户明确说了「打开 XX」，请直接 open "XX"（用用户原话里的那个名字再去试，不要凭猜测换成别的 App，也不要反问用户要打开哪一个）。$backHint';
 }
 
 String? evaluateGlobalKey({

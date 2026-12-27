@@ -100,11 +100,10 @@ class TaskControlService : Service() {
                 TaskRuntime.keepOverlayOnStop = false
                 TaskRuntime.isPaused = false
                 TaskRuntime.lastStepText = text
+                HyperIsland.taskEnabled = overlayEnabled
+                HyperIsland.cancel(this)
                 startForegroundSafe(text, false)
                 acquireWakeLock()
-                if (overlayEnabled) {
-                    OverlayController.show(applicationContext, text, false)
-                }
             }
             ACTION_UPDATE -> {
                 val text = intent?.getStringExtra("text") ?: TaskRuntime.lastStepText
@@ -112,9 +111,6 @@ class TaskControlService : Service() {
                 TaskRuntime.lastStepText = text
                 TaskRuntime.isPaused = paused
                 TaskNotifier.updateRunningNotification(this, text, paused)
-                if (intent?.getBooleanExtra("overlay", true) ?: true) {
-                    OverlayController.update(text, paused)
-                }
             }
             ACTION_STOP -> {
                 stopEverything()

@@ -157,6 +157,17 @@ class DslExecutor {
   /// 本地工具调用守卫（如 phone_open_app / phone_global）：返回非 null 字符串则作为工具结果直接回喂模型
   final Future<String?> Function(String name, Map<String, dynamic> args)? switchGuard;
 
+  /// 权限策略回调（新权限档「仅可查看 / 工作区内修改 / 完全权限」+ 手机操控确认）：
+  /// 返回 'allow' / 'ask' / 'deny'；为 null 时沿用安全引擎默认判定。
+  /// 参数：动词、是否手机操控类动作、是否只读动作、安全等级、安全引擎是否已放行。
+  final String? Function(
+    String verb,
+    bool isPhone,
+    bool readOnlyAction,
+    String level,
+    bool safetyAllowed,
+  )? policyDecide;
+
   DslExecutor({
     this.confirm,
     this.ask,
@@ -170,10 +181,16 @@ class DslExecutor {
     this.runLocalTool,
     this.guardAction,
     this.switchGuard,
+    this.policyDecide,
   });
 
   int _seq = 0;
   UiSnapshot? _snapshot;
+
+  /// 仅测试用：直接注入一份界面快照，避免走原生 dump
+  void debugSetSnapshot(UiSnapshot snap) {
+    _snapshot = snap;
+  }
   DateTime? _lastUiActionAt;
   final Map<String, DslBatchResult> _done = {};
   final List<String> _doneOrder = [];
@@ -197,6 +214,7 @@ class DslExecutor {
   ///    dump 返回「无障碍服务未开启或未连接」）。
   Future<UiSnapshot?> refreshSnapshot() async {
     for (var attempt = 0; attempt < 12; attempt++) {
+      if (shouldStop?.call() == true) return null;
       final res = await PhoneControl.call('dump');
       try {
         final j = jsonDecode(res);
@@ -340,7 +358,15 @@ class DslExecutor {
 
     // ---- 本地动作 ----
     if (a.verb == 'wait') {
-      await Future<void>.delayed(Duration(milliseconds: a.waitMs ?? 0));
+      var left = a.waitMs ?? 0;
+      while (left > 0) {
+        final slice = left > 100 ? 100 : left;
+        await Future<void>.delayed(Duration(milliseconds: slice));
+        left -= slice;
+        if (shouldStop?.call() == true) return ack('executed', 'cancelled', 'E11');
+        await waitIfPaused?.call();
+      }
+      if (shouldStop?.call() == true) return ack('executed', 'cancelled', 'E11');
       return ack('executed', 'ok', 'E00');
     }
     if (a.verb == 'noop') return ack('parsed', 'ok', 'E00');
@@ -950,7 +976,32 @@ class DslExecutor {
     if (safety.isBlock) {
       return ack('authorized', 'blocked', 'E04', {'safety': safety.toJson()});
     }
-    if (safety.isRequireUser) {
+    var needConfirm = safety.isRequireUser;
+    if (policyDecide != null) {
+      const phoneVerbs = {'tap', 'press', 'swipe', 'scroll', 'type', 'key', 'open'};
+      const readonlyVerbs = {'shot', 'screenshot', 'wait', 'snapshot', 'find', 'ask', 'remember', 'ddz'};
+      final isPhoneVerb = phoneVerbs.contains(a.verb);
+      final readonlyVerb = readonlyVerbs.contains(a.verb);
+      final pd = policyDecide!(
+        a.verb,
+        isPhoneVerb,
+        readonlyVerb,
+        safety.level,
+        safety.isAllow,
+      );
+      if (pd == 'deny') {
+        return ack('authorized', 'cancelled', 'E12', {
+          'error': '当前对话权限为「仅可查看」，不允许执行 ${a.verb}（可在对话首页「这次对话的权限」里调整）',
+          'safety': safety.toJson(),
+        });
+      }
+      if (pd == 'allow') {
+        needConfirm = false;
+      } else if (pd == 'ask') {
+        needConfirm = true;
+      }
+    }
+    if (needConfirm) {
       final okConfirm = confirm != null ? await confirm!(a, safety) : false;
       if (!okConfirm) {
         return ack('authorized', 'cancelled', 'E11', {'safety': safety.toJson()});
@@ -1006,11 +1057,13 @@ class DslExecutor {
         // 守卫自身异常不阻断正常执行
       }
     }
+    if (shouldStop?.call() == true) return ack('dispatched', 'cancelled', 'E11');
     switch (a.verb) {
       case 'tap':
         // 只有幂等、无副作用的 tap 允许按 retry=N 自动重试
         final attempts = 1 + (a.retry ?? 0).clamp(0, 3);
         for (var k = 0; k < attempts; k++) {
+          if (shouldStop?.call() == true) return ack('dispatched', 'cancelled', 'E11');
           out = await callNative('tap', {'x': px, 'y': py});
           if (out['ok'] == true) break;
           if (k < attempts - 1) {
@@ -1088,10 +1141,10 @@ class DslExecutor {
         out = await callNative('keyEvent', {'name': a.keyName});
         break;
       case 'open':
-        out = await callNative('openApp', {'app': a.text ?? ''});
-        if (out['ok'] == true) {
-          await Future<void>.delayed(const Duration(milliseconds: 900));
-        }
+        out = await PhoneControl.openVerified(a.text ?? '', stopped: shouldStop);
+        if (shouldStop?.call() == true) return ack('verify', 'cancelled', 'E11');
+        if (out['verified'] == true) return ack('verify', 'ok', 'E00', out);
+        if (out['dispatched'] == true) return ack('verify', 'fail', 'E13', out);
         break;
       case 'ask':
         final answered = ask != null ? await ask!(a.text ?? '', a.effectiveTtl) : false;
