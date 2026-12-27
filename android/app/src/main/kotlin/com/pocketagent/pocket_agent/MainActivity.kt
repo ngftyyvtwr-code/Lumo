@@ -16,6 +16,7 @@ import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import rikka.shizuku.Shizuku
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -50,8 +51,27 @@ class MainActivity : FlutterActivity() {
     private var pendingFocusStart: MethodChannel.Result? = null
     private var pendingFocusNotifPermission: MethodChannel.Result? = null
 
+    // ---- 深层权限（Shizuku 式 / 无线调试）MethodChannel ----
+    private var pendingShizukuPermission: MethodChannel.Result? = null
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == ShizukuSupport.REQUEST_CODE) {
+            completeShizukuPermission(grantResult == PackageManager.PERMISSION_GRANTED)
+        }
+    }
+
+    private fun completeShizukuPermission(granted: Boolean) {
+        val pending = pendingShizukuPermission ?: return
+        pendingShizukuPermission = null
+        pending.success(granted)
+    }
+
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
+        // 注册 Shizuku 授权结果监听（授权弹窗关闭后回调）
+        try {
+            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        } catch (_: Throwable) {
+        }
         // Keep the watch control channel available while focus mode is idle.
         try {
             WatchFocusBridge.start(applicationContext)
@@ -65,6 +85,10 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == ShizukuSupport.REQUEST_CODE) {
+            completeShizukuPermission(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            return
+        }
         if (requestCode == focusNotifPermRequestCode) {
             val pending = pendingFocusNotifPermission
             pendingFocusNotifPermission = null
@@ -98,6 +122,8 @@ class MainActivity : FlutterActivity() {
         // 回到 App 就注册小米手环互联桥（幂等）：手环快应用主动连过来时手机端要有人监听，
         // 不能等用户先打开「手表鼠标」开关才监听，否则手环端一直「等待手机」。
         try { WatchBandBridge.start(this) } catch (_: Exception) {}
+        // 回到前台唤醒一次手环桥轮询，及时接收手环发起的开启/关闭专注模式指令
+        try { WatchFocusBridge.refresh() } catch (_: Exception) {}
         // 回到前台立即把无障碍真实状态推给 Flutter，避免从系统设置返回时页面停留在旧状态
         pushAccessibilityState()
         // 用户从系统设置页返回：延迟 500ms 结算当前权限项，自动继续队列下一项（无论该项是否开启都不死卡）
@@ -235,6 +261,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        try {
+            Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+        } catch (_: Throwable) {
+        }
         // 不在 Activity onDestroy 中清空 TaskRuntime.methodChannel：
         // Activity 重建时引擎可能仍在运行，进程退出时静态对象随之销毁。
         super.onDestroy()
@@ -737,6 +767,14 @@ class MainActivity : FlutterActivity() {
                         // 本机 OCR：把截图/附图里的文字和行中心坐标识别出来，给不支持图片输入的纯文本模型当「文字回执」（不依赖无障碍服务）
                         "ocr" -> ScreenOcr.recognize(call.argument<String>("path")) { r -> result.success(r) }
                         else -> {
+                            // 纯画面采集：无障碍未开启时，shot 走 Shizuku（shell uid）screencap，
+                            // 不经过 MediaProjection、不建虚拟屏、不需要无障碍服务。
+                            if (svc == null && call.method == "shot") {
+                                ShizukuSupport.takeShot(this, call.argument<String>("rect")) { r ->
+                                    result.success(r)
+                                }
+                                return@setMethodCallHandler
+                            }
                             if (svc == null) {
                                 result.error(
                                     "NOT_RUNNING",
@@ -827,6 +865,25 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "bridgeStatus" -> result.success(WatchFocusBridge.diagnostics().toString())
+                    "captureMode" -> result.success(FocusCaptureService.captureMode)
+                    "setPreferredCaptureMode" -> {
+                        val mode = if (call.argument<String>("mode") == FocusCaptureService.MODE_PROJECTION) {
+                            FocusCaptureService.MODE_PROJECTION
+                        } else {
+                            FocusCaptureService.MODE_ACCESSIBILITY
+                        }
+                        getSharedPreferences("pocket_focus_prefs", Context.MODE_PRIVATE)
+                            .edit().putString("preferred_capture_mode", mode).apply()
+                        result.success(null)
+                    }
+                    "preferredCaptureMode" -> result.success(FocusCaptureService.preferredCaptureMode(this))
+                    "setOverlayBlock" -> {
+                        FocusCaptureService.setOverlayBlockEnabled(this, call.argument<Boolean>("enabled") == true)
+                        result.success(null)
+                    }
+                    "probeAccessibilityRead" -> FocusCaptureService.probeAccessibilityRead { map ->
+                        result.success(map)
+                    }
                     "setPaused" -> result.success(FocusCaptureService.handleWatchCommand(
                         if (call.argument<Boolean>("paused") == true) "focus_pause" else "focus_resume"))
                     "getIslandStatus" -> result.success(focusIslandStatus())
@@ -846,6 +903,48 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        // 深层权限（Shizuku 式 / 无线调试）通道
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pocket_agent/shizuku")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "status" -> shizukuAsync(result) { ShizukuSupport.status(this) }
+                    "requestPermission" -> {
+                        if (!ShizukuSupport.isRunning()) {
+                            result.success(false)
+                        } else if (ShizukuSupport.isAuthorized()) {
+                            result.success(true)
+                        } else if (pendingShizukuPermission != null) {
+                            result.error("shizuku_busy", "授权弹窗正在进行，请稍候", null)
+                        } else {
+                            pendingShizukuPermission = result
+                            try {
+                                Shizuku.requestPermission(ShizukuSupport.REQUEST_CODE)
+                            } catch (t: Throwable) {
+                                pendingShizukuPermission = null
+                                result.error("shizuku_request_failed", t.message ?: "无法发起授权", null)
+                            }
+                        }
+                    }
+                    "openWirelessDebugging" -> result.success(ShizukuSupport.openWirelessDebugging(this))
+                    "openShizuku" -> result.success(ShizukuSupport.openShizukuOrDownload(this))
+                    "selfTest" -> shizukuAsync(result) { ShizukuSupport.selfTest() }
+                    "enableAccessibility" -> shizukuAsync(result) { ShizukuSupport.enableAccessibility() }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    /** 在后台线程执行 Shizuku shell 操作，再回主线程返回结果。 */
+    private fun shizukuAsync(result: MethodChannel.Result, block: () -> Any?) {
+        Thread {
+            val out: Any? = try {
+                block()
+            } catch (t: Throwable) {
+                mapOf("ok" to false, "error" to (t.message ?: t.javaClass.simpleName))
+            }
+            permHandler.post { result.success(out) }
+        }.start()
     }
 
     private fun focusIslandStatus(): Map<String, Any> {
@@ -962,6 +1061,34 @@ class MainActivity : FlutterActivity() {
             result.error("focus_busy", "屏幕授权流程正在进行", null)
             return
         }
+        // 读屏方式由用户在专注模式卡片里选择：accessibility = 无障碍截图（免投屏）；projection = 系统屏幕共享。
+        val preferred = FocusCaptureService.preferredCaptureMode(this)
+        if (preferred == FocusCaptureService.MODE_ACCESSIBILITY) {
+            if (Build.VERSION.SDK_INT < 30) {
+                result.error("accessibility_unavailable", "Android 10 及以下不支持无障碍截图，请改选「系统屏幕共享」", null)
+                return
+            }
+            if (PocketAccessibilityService.instance == null) {
+                result.error("accessibility_unavailable", "无障碍服务未开启：请开启 Lumo 无障碍，或改选「系统屏幕共享」", null)
+                return
+            }
+            try {
+                val serviceIntent = Intent(this, FocusCaptureService::class.java).apply {
+                    action = FocusCaptureService.ACTION_START
+                    putExtra(FocusCaptureService.EXTRA_CAPTURE_MODE, FocusCaptureService.MODE_ACCESSIBILITY)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                result.success(true)
+            } catch (e: Exception) {
+                result.error("focus_start_failed", e.message, null)
+            }
+            return
+        }
+        // 系统屏幕共享：需要用户在弹出的系统授权框里确认（若系统提供范围选择，请选「整个屏幕」）。
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         pendingFocusStart = result
         try {
@@ -986,6 +1113,7 @@ class MainActivity : FlutterActivity() {
         try {
             val serviceIntent = Intent(this, FocusCaptureService::class.java).apply {
                 action = FocusCaptureService.ACTION_START
+                putExtra(FocusCaptureService.EXTRA_CAPTURE_MODE, FocusCaptureService.MODE_PROJECTION)
                 putExtra(FocusCaptureService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(FocusCaptureService.EXTRA_RESULT_DATA, data)
             }

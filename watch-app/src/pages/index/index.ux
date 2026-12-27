@@ -13,6 +13,13 @@
                 <input type="button" class="turn" value="下页" @click="nextPage" />
                 <input type="button" class="history" value="换消息" @click="nextNote" />
             </div>
+            <div class="reader-focus">
+                <div class="focus-actions">
+                    <input type="button" class="focus-btn" value="开启专注模式" @click="startFocus" />
+                    <input type="button" class="focus-btn focus-btn-primary" value="关闭专注模式" @click="stopFocus" />
+                </div>
+                <text class="focus-label">专注模式 · {{ focusStatus }}</text>
+            </div>
         </div>
         <div class="controls" if="{{!reading}}">
         <div class="focus-panel">
@@ -85,6 +92,11 @@
     border-radius: 20px; margin-right: 6px; height: 72px; width: 122px;
 }
 .history {width: 150px; background-color: #195647;}
+.reader-focus {
+    flex-direction: column;
+    width: 100%;
+    margin-top: 8px;
+}
 .switcher {height: 52px; width: 156px; color: #8de5c7;}
 .title {
 	font-size: 28px;
@@ -217,6 +229,7 @@ export default {
         wireMode: 0,
         wireReport: "-",
         ackTimer: null,
+        probeTimer: null,
         awaiting: "",
         sid: "",
         seq: 0,
@@ -372,22 +385,30 @@ export default {
                 return;
             }
             if (typeof d.running === "boolean") {
-                if (this.awaiting && d.ok === false) {
+                const awaiting = this.awaiting;
+                const matched = awaiting && (
+                    awaiting === "focus_start" ? d.running === true
+                    : awaiting === "focus_stop" ? d.running === false
+                    : d.running && (d.paused === true) === (awaiting === "focus_pause")
+                );
+                if (awaiting && d.ok === false) {
                     clearTimeout(this.ackTimer);
                     this.ackTimer = null;
                     this.awaiting = "";
-                } else if (this.awaiting && d.running && (d.paused === true) === (this.awaiting === "focus_pause")) {
+                } else if (matched) {
                     clearTimeout(this.ackTimer);
                     this.ackTimer = null;
                     this.awaiting = "";
                 }
                 this.focusRunning = d.running;
                 this.focusPaused = d.paused === true;
-                this.focusStatus = !d.running
-                    ? "未运行"
-                    : d.paused === true
-                        ? "已暂停"
-                        : "正在识别";
+                this.focusStatus = d.ok === false && d.error
+                    ? String(d.error).slice(0, 18)
+                    : !d.running
+                        ? "未运行"
+                        : d.paused === true
+                            ? "已暂停"
+                            : "正在识别";
             }
             if (d.ok === false) {
                 if (d.running === false) {
@@ -423,19 +444,41 @@ export default {
 		}
         if (!this.connected) { this.focusStatus="等待手机回应";this.refreshState();return; }
         if (this.awaiting) return;
-        this.focusStatus = op === "focus_pause" ? "正在暂停…" : "正在继续…";
+        const labels = {
+            focus_start: "正在开启专注模式…",
+            focus_stop: "正在关闭专注模式…",
+            focus_pause: "正在暂停…",
+            focus_resume: "正在继续…",
+        };
+        this.focusStatus = labels[op] || "正在发送…";
         this.awaiting=op;
         if (!this.send({op:op})) {
             this.awaiting="";
             this.focusStatus="发送失败";
             return;
         }
+        const waiting = op === "focus_start" || op === "focus_stop";
         this.ackTimer=setTimeout(() => {
             if (!this.awaiting) return;
             this.awaiting="";
             this.focusStatus="未收到回执";
             this.send({op:"focus_status"});
-        },5000);
+        }, waiting ? 8000 : 5000);
+        if (waiting) {
+            if (this.probeTimer) { clearTimeout(this.probeTimer); this.probeTimer = null; }
+            this.probeTimer = setTimeout(() => {
+                this.probeTimer = null;
+                if (this.awaiting === op) this.send({op:"focus_status"});
+            }, 1200);
+        }
+	},
+
+	startFocus() {
+		this.focusCommand("focus_start");
+	},
+
+	stopFocus() {
+		this.focusCommand("focus_stop");
 	},
 
 	pauseFocus() {
@@ -450,6 +493,7 @@ export default {
         this.cancelTouch();
         if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
         if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
+        if (this.probeTimer) { clearTimeout(this.probeTimer); this.probeTimer = null; }
         if (this.tapTimer) { clearTimeout(this.tapTimer); this.tapTimer = null; }
         this.pendingTap = null;
         this.awaiting="";

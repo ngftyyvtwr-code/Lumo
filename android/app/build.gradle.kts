@@ -65,4 +65,8 @@ dependencies {
     // 专注模式屏幕 OCR：ML Kit 中英文文字识别
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    // 深层权限（Shizuku 式）：通过系统无线调试授权 shell 级能力
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("dev.rikka.shizuku:aidl:13.1.5")
 }

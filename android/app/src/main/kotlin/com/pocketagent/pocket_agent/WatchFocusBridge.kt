@@ -47,7 +47,11 @@ object WatchFocusBridge {
         "move", "tap", "click", "longpress", "dblclick", "scroll", "show", "hide",
         "home", "back", "recents", "cancel"
     )
-    private val FOCUS_OPS = setOf("focus_pause", "focus_resume", "focus_status", "pause", "resume")
+    private val FOCUS_OPS = setOf(
+        "focus_pause", "focus_resume", "focus_status", "pause", "resume",
+        "focus_start", "focus_stop", "focus_on", "focus_off", "start_focus", "stop_focus"
+    )
+    @Volatile private var appCtx: Context? = null
 
     private fun reachable(): Boolean = checkedAt != 0L &&
         android.os.SystemClock.elapsedRealtime() - checkedAt < REACHABLE_WINDOW_MS
@@ -88,8 +92,8 @@ object WatchFocusBridge {
                     if (wakeRequested) {
                         wakeRequested = false
                         main.post(this)
-                    } else if (FocusCaptureService.isRunning || WatchMouse.isRunning() ||
-                        (lastState.startsWith("true") && failures < 3)) {
+                    } else {
+                        // 保持低频轮询：专注模式空闲时也要接收手环发起的「开启/关闭专注模式」指令
                         main.postDelayed(this, delay)
                     }
                 }
@@ -97,7 +101,10 @@ object WatchFocusBridge {
         }
     }
 
-    fun start(@Suppress("UNUSED_PARAMETER") context: Context) = refresh()
+    fun start(context: Context) {
+        appCtx = context.applicationContext
+        refresh()
+    }
 
     fun refresh() {
         main.post {
@@ -158,7 +165,7 @@ object WatchFocusBridge {
                         if (ageMs > FOCUS_COMMAND_MAX_AGE_MS) {
                             expiredReply(op, args, "指令已过期")
                         } else {
-                            FocusCaptureService.handleWatchCommand(payload)
+                            FocusCaptureService.handleWatchCommand(payload, appCtx)
                         }
                     }
                     in MOUSE_OPS -> {
@@ -182,10 +189,10 @@ object WatchFocusBridge {
             }
         }
         return when {
-            !readyForDelivery() -> 4_000L
+            !readyForDelivery() -> if (running) 4_000L else 8_000L
             mouseEnabled() -> 90L
             running && (registered || !supportsExchange) -> 500L
-            else -> 3_000L
+            else -> 2_000L
         }
     }
 

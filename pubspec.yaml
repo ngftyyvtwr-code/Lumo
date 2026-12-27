@@ -1,7 +1,7 @@
 name: pocket_agent
 description: Lumo — 手机端 AI Agent 客户端（原「随身智能体」完整版）
 publish_to: 'none'
-version: 1.9.4+54
+version: 1.9.7+57
 
 environment:
   sdk: ^3.6.0

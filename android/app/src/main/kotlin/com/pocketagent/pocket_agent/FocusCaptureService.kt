@@ -43,11 +43,42 @@ class FocusCaptureService : Service() {
         const val ACTION_STOP = "com.pocketagent.pocket_agent.focus.STOP"
         const val EXTRA_RESULT_CODE = "projection_result_code"
         const val EXTRA_RESULT_DATA = "projection_result_data"
+        /// 读屏通道：accessibility = 无障碍截图（免投屏、无系统授权弹窗）；projection = 系统屏幕共享（兜底）
+        const val EXTRA_CAPTURE_MODE = "focus_capture_mode"
+        const val MODE_ACCESSIBILITY = "accessibility"
+        const val MODE_PROJECTION = "projection"
+        private const val FRAME_INTERVAL_MS = 2_200L
 
         private const val CHANNEL_ID = "focus_mode_capture_island_v2"
         private const val NOTIFICATION_ID = 7417
         private const val PREFS_NAME = "FlutterSharedPreferences"
         private const val STATE_KEY = "flutter.pocket_agent_state_v1"
+
+        /** 当前（或最近一次）专注模式使用的读屏通道；未运行为空字符串。 */
+        @Volatile var captureMode: String = ""
+            private set
+
+        /** 专注模式运行期间是否禁用 Lumo 自己的悬浮窗（悬浮光标等）；默认开启，可在专注模式卡片关闭。 */
+        @Volatile private var blockOverlaysEnabled: Boolean = true
+
+        fun setOverlayBlockEnabled(context: Context?, enabled: Boolean) {
+            blockOverlaysEnabled = enabled
+            if (enabled) {
+                if (isRunning) {
+                    try { WatchMouse.suppressOverlayForFocus() } catch (_: Exception) {}
+                }
+            } else {
+                try { WatchMouse.releaseOverlaySuppression() } catch (_: Exception) {}
+            }
+        }
+
+        private fun applyOverlayBlock() {
+            if (blockOverlaysEnabled) {
+                try { WatchMouse.suppressOverlayForFocus() } catch (_: Exception) {}
+            } else {
+                try { WatchMouse.releaseOverlaySuppression() } catch (_: Exception) {}
+            }
+        }
 
         @Volatile
         var isRunning: Boolean = false
@@ -102,7 +133,79 @@ class FocusCaptureService : Service() {
             }
         }
 
-        fun handleWatchCommand(rawMessage: String): String {
+        private const val FOCUS_PREFS = "pocket_focus_prefs"
+        private const val PREF_CAPTURE_MODE = "preferred_capture_mode"
+
+        /** 用户在专注模式卡片里选择的读屏方式：accessibility = 无障碍截图（默认）；projection = 系统屏幕共享。 */
+        fun preferredCaptureMode(context: Context): String {
+            return try {
+                val mode = context.getSharedPreferences(FOCUS_PREFS, Context.MODE_PRIVATE)
+                    .getString(PREF_CAPTURE_MODE, MODE_ACCESSIBILITY)
+                if (mode == MODE_PROJECTION) MODE_PROJECTION else MODE_ACCESSIBILITY
+            } catch (_: Exception) {
+                MODE_ACCESSIBILITY
+            }
+        }
+
+        private fun watchOpReply(
+            ok: Boolean,
+            running: Boolean,
+            paused: Boolean,
+            message: String,
+            error: String? = null
+        ): String {
+            val out = JSONObject().put("ok", ok).put("running", running).put("paused", paused).put("message", message)
+            if (error != null) out.put("error", error)
+            return out.toString()
+        }
+
+        private fun watchSyncEnabled(context: Context): Boolean = try {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(STATE_KEY, null)
+            raw == null || JSONObject(raw).optBoolean("watchAutoSync", true)
+        } catch (_: Exception) { true }
+
+        /** 手环发起的「开启专注模式」：读屏方式为无障碍截图且无障碍可用时免弹窗启动。 */
+        private fun requestWatchStart(context: Context?): String {
+            if (isRunning) return watchOpReply(true, true, isPaused, if (isPaused) "已暂停" else "正在识别")
+            if (context == null) return watchOpReply(false, false, false, "无法开启专注模式", "请先打开 Lumo")
+            if (!watchSyncEnabled(context)) {
+                return watchOpReply(false, false, false, "无法开启专注模式", "请先打开手环消息同步")
+            }
+            if (preferredCaptureMode(context) != MODE_ACCESSIBILITY) {
+                return watchOpReply(false, false, false, "无法开启专注模式", "屏幕共享需在 Lumo 开启")
+            }
+            if (Build.VERSION.SDK_INT < 30 || PocketAccessibilityService.instance == null) {
+                return watchOpReply(false, false, false, "无法开启专注模式", "请先开启 Lumo 无障碍")
+            }
+            return try {
+                val intent = Intent(context, FocusCaptureService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_CAPTURE_MODE, MODE_ACCESSIBILITY)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                watchOpReply(true, isRunning, isPaused, "正在开启专注模式")
+            } catch (_: Throwable) {
+                watchOpReply(false, isRunning, isPaused, "无法开启专注模式", "请先打开 Lumo")
+            }
+        }
+
+        /** 手环发起的「关闭专注模式」：直接停服务，不依赖界面。 */
+        private fun requestWatchStop(context: Context?): String {
+            if (!isRunning) return watchOpReply(true, false, false, "专注模式未运行")
+            if (context == null) return watchOpReply(false, true, isPaused, "无法关闭专注模式", "请稍后重试")
+            return try {
+                context.stopService(Intent(context, FocusCaptureService::class.java))
+                watchOpReply(true, false, false, "正在关闭专注模式")
+            } catch (_: Throwable) {
+                watchOpReply(false, isRunning, isPaused, "无法关闭专注模式", "请稍后重试")
+            }
+        }
+
+        fun handleWatchCommand(rawMessage: String, context: Context? = null): String {
             val command = try {
                 if (rawMessage.startsWith("{")) JSONObject(rawMessage) else JSONObject().put("op", rawMessage)
             } catch (_: Exception) {
@@ -114,8 +217,95 @@ class FocusCaptureService : Service() {
                 return service?.watchState("已连接")
                     ?: JSONObject().put("ok", true).put("pong", true).put("running", false).put("paused", false).toString()
             }
+            if (op == "focus_start" || op == "focus_on" || op == "start_focus") return requestWatchStart(context)
+            if (op == "focus_stop" || op == "focus_off" || op == "stop_focus") return requestWatchStop(context)
             return service?.handleWatchOperation(op)
                 ?: JSONObject().put("ok", false).put("running", false).put("paused", false).put("error", "专注模式未运行").toString()
+        }
+
+        /** 把一张整屏位图缩到长边 ≤1440 后交还（会回收传入的位图，若发生缩放）。 */
+        internal fun scaleForOcr(source: Bitmap): Bitmap {
+            val longest = maxOf(source.width, source.height)
+            if (longest <= 1440) return source
+            val scale = 1440.0 / longest
+            val scaled = Bitmap.createScaledBitmap(
+                source,
+                (source.width * scale).toInt().coerceAtLeast(1),
+                (source.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+            if (scaled !== source) source.recycle()
+            return scaled
+        }
+
+        /**
+         * 免投屏读屏自检：用无障碍截图抓一帧当前屏幕并跑一遍 OCR，不依赖手环 / AstroBox 连接。
+         * 结果在主线程回调：{ok, mode, text, chars, width, height, ms} 或 {ok:false, error}。
+         */
+        fun probeAccessibilityRead(cb: (Map<String, Any>) -> Unit) {
+            val main = Handler(android.os.Looper.getMainLooper())
+            fun fail(message: String) = main.post { cb(mapOf("ok" to false, "error" to message)) }
+            if (Build.VERSION.SDK_INT < 30) {
+                fail("Android 11 以下不支持无障碍免投屏读屏")
+                return
+            }
+            val svc = PocketAccessibilityService.instance
+            if (svc == null) {
+                fail("无障碍服务未连接，请先在系统设置里开启 Lumo 无障碍")
+                return
+            }
+            val startedAt = SystemClock.elapsedRealtime()
+            svc.takeFocusScreenshot { bmp, code ->
+                if (bmp == null) {
+                    fail(svc.describeScreenshotError(code))
+                    return@takeFocusScreenshot
+                }
+                val scaled = try {
+                    scaleForOcr(bmp)
+                } catch (t: Throwable) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    fail("截图缩放失败：" + (t.message ?: t.javaClass.simpleName))
+                    return@takeFocusScreenshot
+                }
+                val width = scaled.width
+                val height = scaled.height
+                val latin: TextRecognizer?
+                val chinese: TextRecognizer?
+                try {
+                    latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                    chinese = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                } catch (t: Throwable) {
+                    if (!scaled.isRecycled) scaled.recycle()
+                    fail("文字识别组件初始化失败：" + (t.message ?: t.javaClass.simpleName))
+                    return@takeFocusScreenshot
+                }
+                val input = InputImage.fromBitmap(scaled, 0)
+                val latinTask = latin.process(input)
+                val chineseTask = chinese.process(input)
+                Tasks.whenAllComplete(latinTask, chineseTask).addOnCompleteListener {
+                    val lt = if (latinTask.isSuccessful) latinTask.result?.text.orEmpty() else ""
+                    val ct = if (chineseTask.isSuccessful) chineseTask.result?.text.orEmpty() else ""
+                    try { scaled.recycle() } catch (_: Exception) {}
+                    try { latin.close() } catch (_: Exception) {}
+                    try { chinese.close() } catch (_: Exception) {}
+                    val recognized = if (ct.any { it.code in 0x4E00..0x9FFF }) ct else lt.ifBlank { ct }
+                    val text = recognized.replace(Regex("\\s+"), " ").trim()
+                    val elapsed = SystemClock.elapsedRealtime() - startedAt
+                    main.post {
+                        cb(
+                            mapOf(
+                                "ok" to true,
+                                "mode" to MODE_ACCESSIBILITY,
+                                "text" to text.take(600),
+                                "chars" to text.length,
+                                "width" to width,
+                                "height" to height,
+                                "ms" to elapsed,
+                            )
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -145,6 +335,55 @@ class FocusCaptureService : Service() {
         }
     }
 
+    /** 无障碍截图的节拍器：每 ~0.65s 看一次能不能截（真正截屏间隔由 lastFrameAt 限制在 2.2s 以上）。 */
+    private val accessibilityTick = object : Runnable {
+        override fun run() {
+            if (!isRunning || captureMode != MODE_ACCESSIBILITY) return
+            grabAccessibilityFrame()
+            captureHandler.postDelayed(this, 650L)
+        }
+    }
+
+    private fun grabAccessibilityFrame() {
+        val now = SystemClock.elapsedRealtime()
+        if (!isRunning || isPaused || !syncEnabled || !WatchFocusBridge.readyForDelivery() ||
+            now - lastFrameAt < FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) return
+        val svc = PocketAccessibilityService.instance
+        if (svc == null) {
+            processingFrame.set(false)
+            deliveryStatus = "无障碍服务已断开，请重新开启专注模式"
+            return
+        }
+        lastFrameAt = now
+        val frameEpoch = epoch.get()
+        svc.takeFocusScreenshot { bmp, code ->
+            if (bmp == null) {
+                processingFrame.set(false)
+                if (isRunning && !isPaused && activeService === this && epoch.get() == frameEpoch) {
+                    if (code != android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        deliveryStatus = "免投屏读屏失败：" + svc.describeScreenshotError(code)
+                    }
+                }
+                return@takeFocusScreenshot
+            }
+            captureHandler.post {
+                if (!isRunning || captureMode != MODE_ACCESSIBILITY || activeService !== this) {
+                    bmp.recycle()
+                    processingFrame.set(false)
+                    return@post
+                }
+                val scaled = try {
+                    scaleForOcr(bmp)
+                } catch (_: Throwable) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    processingFrame.set(false)
+                    return@post
+                }
+                runOcr(scaled, frameEpoch)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeService = this
@@ -153,6 +392,10 @@ class FocusCaptureService : Service() {
             val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(STATE_KEY, null)
             raw != null && JSONObject(raw).optBoolean("watchAutoSync", true)
         } catch (_: Exception) { false }
+        blockOverlaysEnabled = try {
+            val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(STATE_KEY, null)
+            raw == null || JSONObject(raw).optBoolean("focusBlockOverlays", true)
+        } catch (_: Exception) { true }
         captureThread = HandlerThread("LightyuFocusCapture").apply { start() }
         captureHandler = Handler(captureThread.looper)
         try {
@@ -180,8 +423,29 @@ class FocusCaptureService : Service() {
 
     private fun startCapture(intent: Intent) {
         try {
+            // 读屏方式完全按调用方选择执行，不再自动「优先无障碍、失败回退投屏」。
+            val requestedMode = intent.getStringExtra(EXTRA_CAPTURE_MODE) ?: MODE_PROJECTION
+            val useAccessibility = requestedMode == MODE_ACCESSIBILITY
+            if (useAccessibility && (Build.VERSION.SDK_INT < 30 || PocketAccessibilityService.instance == null)) {
+                throw IllegalStateException("无障碍服务未开启，无法使用无障碍截图")
+            }
+            captureMode = if (useAccessibility) MODE_ACCESSIBILITY else MODE_PROJECTION
             startAsForeground()
             check(::latinRecognizer.isInitialized && ::chineseRecognizer.isInitialized)
+
+            if (useAccessibility) {
+                isPaused = false
+                isRunning = true
+                deliveryStatus = ""
+                applyOverlayBlock()
+                lastReady = WatchFocusBridge.readyForDelivery()
+                WatchFocusBridge.refresh()
+                try { WatchBandBridge.start(applicationContext) } catch (_: Exception) {}
+                updateForegroundNotification()
+                captureHandler.removeCallbacks(accessibilityTick)
+                captureHandler.postDelayed(accessibilityTick, 400L)
+                return
+            }
 
             val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
             @Suppress("DEPRECATION")
@@ -218,12 +482,13 @@ class FocusCaptureService : Service() {
             ) ?: throw IllegalStateException("无法创建屏幕读取通道")
             isPaused = false
             isRunning = true
+            applyOverlayBlock()
             lastReady = WatchFocusBridge.readyForDelivery()
             WatchFocusBridge.refresh()
             try { WatchBandBridge.start(applicationContext) } catch (_: Exception) {}
             updateForegroundNotification()
-        } catch (_: Exception) {
-            if (deliveryStatus.isBlank()) deliveryStatus = "屏幕读取启动失败，请重新授权"
+        } catch (e: Exception) {
+            if (deliveryStatus.isBlank()) deliveryStatus = e.message?.takeIf { it.isNotBlank() } ?: "屏幕读取启动失败，请重新授权"
             isRunning = false
             releaseCapture()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -240,13 +505,12 @@ class FocusCaptureService : Service() {
 
         val now = SystemClock.elapsedRealtime()
         if (!isRunning || isPaused || !syncEnabled || !WatchFocusBridge.readyForDelivery() ||
-            now - lastFrameAt < 2_200L || !processingFrame.compareAndSet(false, true)) {
+            now - lastFrameAt < FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) {
             image.close()
             return
         }
         lastFrameAt = now
         val frameEpoch = epoch.get()
-        fun current() = isRunning && !isPaused && syncEnabled && activeService === this && epoch.get() == frameEpoch
 
         val bitmap = try {
             imageToBitmap(image)
@@ -259,7 +523,12 @@ class FocusCaptureService : Service() {
             processingFrame.set(false)
             return
         }
+        runOcr(bitmap, frameEpoch)
+    }
 
+    /** 对一帧已缩放的屏幕位图跑 OCR，并通过现有链路识别题目、请求模型、发送答案。 */
+    private fun runOcr(bitmap: Bitmap, frameEpoch: Int) {
+        fun current() = isRunning && !isPaused && syncEnabled && activeService === this && epoch.get() == frameEpoch
         try {
             val input = InputImage.fromBitmap(bitmap, 0)
             val latinTask = latinRecognizer.process(input)
@@ -304,6 +573,7 @@ class FocusCaptureService : Service() {
             }
         } catch (_: Exception) {
             // The service may have stopped while ML Kit was accepting a frame.
+            if (!bitmap.isRecycled) bitmap.recycle()
             processingFrame.set(false)
             if (current()) deliveryStatus = "文字识别暂时不可用"
         }
@@ -318,19 +588,7 @@ class FocusCaptureService : Service() {
         padded.copyPixelsFromBuffer(plane.buffer)
         val cropped = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
         if (cropped !== padded) padded.recycle()
-
-        val longest = maxOf(cropped.width, cropped.height)
-        if (longest <= 1440) return cropped
-
-        val scale = 1440.0 / longest
-        val scaled = Bitmap.createScaledBitmap(
-            cropped,
-            (cropped.width * scale).toInt().coerceAtLeast(1),
-            (cropped.height * scale).toInt().coerceAtLeast(1),
-            true,
-        )
-        if (scaled !== cropped) cropped.recycle()
-        return scaled
+        return scaleForOcr(cropped)
     }
 
     private fun looksLikeQuestion(text: String): Boolean {
@@ -500,12 +758,23 @@ class FocusCaptureService : Service() {
 
     private fun startAsForeground() {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
+        if (Build.VERSION.SDK_INT >= 34) {
+            val type = if (captureMode == MODE_ACCESSIBILITY) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (captureMode == MODE_ACCESSIBILITY) {
+                startForeground(NOTIFICATION_ID, notification)
+            } else {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -527,9 +796,11 @@ class FocusCaptureService : Service() {
     }
 
     private fun notificationLine(): String = when {
-        !isRunning -> "正在准备屏幕共享"
+        !isRunning && captureMode == MODE_PROJECTION -> "正在准备屏幕共享"
+        !isRunning -> "正在准备读屏"
         isPaused -> "已暂停识别，可从手机或手环继续"
         !syncEnabled || !WatchFocusBridge.readyForDelivery() -> displayStatus()
+        captureMode == MODE_ACCESSIBILITY -> "正在免投屏识别屏幕，答案将发送到手环"
         else -> "正在识别屏幕，答案将发送到手环"
     }
 
@@ -633,6 +904,9 @@ class FocusCaptureService : Service() {
     @Synchronized private fun releaseCapture(stopProjection: Boolean = true) {
         isRunning = false
         epoch.incrementAndGet()
+        try { WatchMouse.releaseOverlaySuppression() } catch (_: Exception) {}
+        if (::captureHandler.isInitialized) captureHandler.removeCallbacks(accessibilityTick)
+        captureMode = ""
         WatchFocusBridge.refresh()
         isPaused = false
         imageReader?.setOnImageAvailableListener(null, null)

@@ -1,7 +1,7 @@
 {
   "name": "Lumo 手环联动",
   "icon": "icon.png",
-  "version": "1.3.7",
+  "version": "1.3.8",
   "description": "Lumo 手环通知、专注控制与腕上鼠标。支持腕上消息阅读、最近五条缓存和接收回执。",
   "author": "PocketAgent",
   "website": "https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Template-Rust",

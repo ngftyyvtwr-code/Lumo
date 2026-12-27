@@ -65,15 +65,27 @@
                 android:value="AI phone operation task keep-alive, live status and quick stop"/>
         </service>
 
+        <!-- 深层权限（Shizuku 式）：Shizuku SDK 需要的授权 Provider -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <receiver
             android:name=".ControlActionReceiver"
             android:exported="false"/>
-        <!-- 专注模式：屏幕共享识题服务（mediaProjection 前台服务） -->
+        <!-- 专注模式：读屏识题服务（无障碍截图免投屏；Android 10 及以下/无障碍未开时回退 mediaProjection 屏幕共享） -->
         <service
             android:name=".FocusCaptureService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Focus mode OCR reading of the current screen via AccessibilityService screenshot"/>
+        </service>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
@@ -98,5 +110,6 @@
         <provider android:authorities="miui.statusbar.notification.public"/>
         <package android:name="com.mi.health"/>
         <package android:name="com.xiaomi.wearable"/>
+        <package android:name="moe.shizuku.privileged.api"/>
     </queries>
 </manifest>

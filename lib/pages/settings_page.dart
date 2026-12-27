@@ -12,6 +12,7 @@ import '../store.dart';
 import '../tools.dart';
 import '../watch_mouse.dart';
 import '../widgets/focus_mode_card.dart';
+import '../widgets/shizuku_card.dart';
 import 'workbuddy_page.dart';
 import 'skydive_console.dart';
 import 'permission_page.dart';
@@ -531,6 +532,8 @@ class SettingsPage extends StatelessWidget {
               FocusModeCard(store: store),
               const SizedBox(height: 10),
               _WatchSyncCard(store: store),
+              _sectionTitle(context, '深层权限（无线调试 · Shizuku）'),
+              const ShizukuCard(),
               _sectionTitle(context, '通知'),
               AnimatedBuilder(
                 animation: store,

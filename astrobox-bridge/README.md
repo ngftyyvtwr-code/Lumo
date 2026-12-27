@@ -1,6 +1,6 @@
 # Lumo 手环联动插件（AstroBox）
 
-AstroBox API Level 4 插件（Rust / WASM，当前版本 1.3.7）。它在 `127.0.0.1:42873` 开本机 HTTP 服务，负责两条链路：把 Lumo 的回答作为 AstroBox 通知发给手环；接收「Lumo 专注控制」快应用的暂停/继续指令，并转给手机 App 的专注服务。
+AstroBox API Level 4 插件（Rust / WASM，当前版本 1.3.8）。它在 `127.0.0.1:42873` 开本机 HTTP 服务，负责两条链路：把 Lumo 的回答作为 AstroBox 通知发给手环；接收「Lumo 专注控制」快应用的「开启 / 关闭专注模式」「暂停 / 继续」指令，并转给手机 App 的专注服务（专注模式未运行时 `focus_start` / `focus_stop` 也放行入队；未运行时收到 `focus_stop` 直接回 `running:false`）。
 
 权限：`http-server`、`device`、`notification`、`interconnect`。服务只绑定回环地址，不对局域网开放；插件不接收 API Key。
 
@@ -10,7 +10,7 @@ AstroBox API Level 4 插件（Rust / WASM，当前版本 1.3.7）。它在 `127.
 - `POST /notify`：发送手环通知，JSON 为 `{"title":"Lumo","text":"回答内容"}`。
 - `GET /watch/commands`：手机 App 轮询待处理的专注控制指令。
 - `POST /watch/reply`：手机 App 回传指令处理状态，插件再经 AstroBox Interconnect 发回手环。
-- `POST /focus/state`：同步手机端当前专注模式运行/暂停状态。
+- `POST /focus/state`：手机 App 轮询时同步当前专注模式运行/暂停/腕上鼠标状态，并在同一响应里带回 `devices`、`commands`（待处理指令：`focus_start` / `focus_stop` / `focus_pause` / `focus_resume` / 腕上鼠标指令等）、`interconnect`、`exchange`、`watch_active`。
 
 ## 构建
 

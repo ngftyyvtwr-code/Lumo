@@ -53,6 +53,8 @@ object WatchMouse {
     @Volatile private var cx = 0f
     @Volatile private var cy = 0f
     @Volatile private var visible = false
+    /** 专注模式要求禁用悬浮窗时置真：隐藏光标并阻止任何指令再次显示它。 */
+    @Volatile private var focusOverlaySuppressed = false
 
     private var cursorView: View? = null
     private var cursorWm: WindowManager? = null
@@ -222,6 +224,29 @@ object WatchMouse {
     }
 
     fun isRunning() = running
+
+    /** 专注模式运行期间禁用悬浮窗：隐藏当前悬浮光标，并在专注结束前阻止它再次显示。 */
+    fun suppressOverlayForFocus() {
+        focusOverlaySuppressed = true
+        main.removeCallbacks(dismissCursor)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            hideCursorOnMain()
+        } else {
+            main.post { hideCursorOnMain() }
+        }
+    }
+
+    /** 专注模式结束或关闭「专注时禁用悬浮窗」：恢复悬浮窗可用；手表鼠标仍开着则恢复显示光标。 */
+    fun releaseOverlaySuppression() {
+        if (!focusOverlaySuppressed) return
+        focusOverlaySuppressed = false
+        main.post {
+            val svc = svcRef
+            if (running && svc != null) showCursorOnMain(svc) else hideCursorOnMain()
+        }
+    }
+
+    fun isOverlaySuppressed(): Boolean = focusOverlaySuppressed
 
     fun setVisible(show: Boolean): String {
         val svc = svcRef
@@ -608,6 +633,7 @@ object WatchMouse {
 
     private fun showCursorOnMain(svc: AccessibilityService) {
         if (!running || svc !== svcRef) return
+        if (focusOverlaySuppressed) return
         try {
             if (cursorView == null) {
                 cursorSizePx = dp(svc, sizeDp)

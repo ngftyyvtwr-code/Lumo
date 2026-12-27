@@ -1,8 +1,8 @@
 {
   "package": "com.pocketagent.pocket_agent",
   "name": "Lumo 腕上助手",
-  "versionName": "1.2.5",
-  "versionCode": 9,
+  "versionName": "1.2.6",
+  "versionCode": 10,
   "minPlatformVersion": 1200,
   "icon": "/common/logo.png",
   "simulationVersion": "default",

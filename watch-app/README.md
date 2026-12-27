@@ -1,8 +1,9 @@
 # Lumo 腕上助手（手环快应用）
 
-小米手环 9 Pro（Vela 快应用）端界面，配合 `astrobox-bridge/` 的 AstroBox 插件与 Lumo 手机端使用：
+小米手环 9 Pro（Vela 快应用，当前版本 1.2.6）端界面，配合 `astrobox-bridge/` 的 AstroBox 插件与 Lumo 手机端使用：
 
 - 接收 Lumo 的回复通知 / 专注模式答案，并可从手环回传暂停、继续、接收回执；
+- 消息模式页带「开启专注模式」「关闭专注模式」按钮与专注状态标签（`focus_start` / `focus_stop` 经 AstroBox 互联发给手机端，手机回执后更新状态）；
 - 腕上鼠标（触控板）模式：点击、移动、返回等指令通过 AstroBox 互联发给手机端 `WatchMouse`；
 - 最近消息缓存（最近 5 条）。
 

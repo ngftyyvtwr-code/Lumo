@@ -17,7 +17,7 @@ use astrobox::psys_host_v4::{device, http_server, interconnect, notification, re
 use exports::astrobox::psys_plugin_v4::{event, http, lifecycle};
 
 const BRIDGE_PORT: u16 = 42873;
-const BRIDGE_VERSION: &str = "1.3.7";
+const BRIDGE_VERSION: &str = "1.3.8";
 const WATCH_APP_PACKAGE: &str = "com.pocketagent.pocket_agent";
 const SCAN_INTERVAL_MS: u64 = 2_000;
 static NEXT_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(17500);
@@ -84,6 +84,8 @@ struct WatchCommand {
     addr: String,
     payload: String,
     mouse: bool,
+    /// 空闲（专注模式未运行）时也允许排队并投递的命令，例如手环发起的 focus_start / focus_stop。
+    allow_idle: bool,
     at_ms: u64,
 }
 
@@ -200,6 +202,8 @@ impl BridgeState {
                         && self.active(now)
                         && self.last_addr == c.addr
                         && now.abs_diff(c.at_ms) < 700
+                } else if c.allow_idle {
+                    now.abs_diff(c.at_ms) < 4_000
                 } else {
                     self.running && now.abs_diff(c.at_ms) < 4_000
                 }
@@ -207,6 +211,17 @@ impl BridgeState {
             .map(|c| json!({"addr":c.addr,"payload":c.payload,"paired":c.mouse,
                 "age_ms": now.saturating_sub(c.at_ms)}))
             .collect()
+    }
+
+    /// 手机端同步完运行状态后清理过时命令：鼠标关掉就丢鼠标命令；
+    /// 专注模式未运行就丢暂停/继续命令，但保留手环发起的开启/关闭命令（allow_idle）。
+    fn prune_commands_for_state(&mut self) {
+        if !self.mouse {
+            self.commands.retain(|c| !c.mouse);
+        }
+        if !self.running {
+            self.commands.retain(|c| c.mouse || c.allow_idle);
+        }
     }
 }
 
@@ -333,7 +348,7 @@ async fn handle_interconnect_event(event_payload: &str) {
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    if !matches!(op, "ping"|"focus_status"|"status"|"focus_pause"|"pause"|"focus_resume"|"resume"|"move"|"click"|"tap"|"longpress"|"dblclick"|"show"|"hide"|"home"|"back"|"recents"|"scroll"|"cancel") {
+    if !matches!(op, "ping"|"focus_status"|"status"|"focus_pause"|"pause"|"focus_resume"|"resume"|"focus_start"|"focus_stop"|"move"|"click"|"tap"|"longpress"|"dblclick"|"show"|"hide"|"home"|"back"|"recents"|"scroll"|"cancel") {
         with_state(|s| s.last_rx = "missing_op".into());
         return;
     }
@@ -386,6 +401,48 @@ async fn handle_interconnect_event(event_payload: &str) {
                         addr,
                         payload,
                         mouse: false,
+                        allow_idle: false,
+                        at_ms: now,
+                    });
+                });
+            }
+        }
+        "focus_start" | "focus_stop" => {
+            let (alive, running) = with_state(|state| (state.live(now), state.running));
+            if op == "focus_stop" && !running {
+                let response = json!({
+                    "ok": true,
+                    "running": false,
+                    "paused": false,
+                    "message": "专注模式未运行",
+                })
+                .to_string();
+                if let Err(reason) = send_watch_message(&addr, &response).await {
+                    println!("Lumo interconnect reply failed: {reason}");
+                }
+            } else if !alive {
+                let response = json!({
+                    "ok": false,
+                    "running": false,
+                    "paused": false,
+                    "error": "请先打开 Lumo",
+                })
+                .to_string();
+                if let Err(reason) = send_watch_message(&addr, &response).await {
+                    println!("Lumo interconnect reply failed: {reason}");
+                }
+            } else {
+                with_state(|state| {
+                    // 只保留最新一条待执行的专注模式启停命令
+                    state.commands.retain(|c| c.mouse || c.addr != addr);
+                    if state.commands.len() >= 16 {
+                        state.commands.pop_front();
+                    }
+                    state.commands.push_back(WatchCommand {
+                        addr,
+                        payload,
+                        mouse: false,
+                        allow_idle: true,
                         at_ms: now,
                     });
                 });
@@ -404,6 +461,7 @@ async fn handle_interconnect_event(event_payload: &str) {
                     addr: addr.clone(),
                     payload: payload.clone(),
                     mouse: true,
+                    allow_idle: false,
                     at_ms: now,
                 });
                 true
@@ -537,9 +595,7 @@ fn update_focus_state(body: &[u8]) -> http_server::Response {
         if !state.mouse {
             state.commands.retain(|c| !c.mouse);
         }
-        if !state.running {
-            state.commands.retain(|c| c.mouse);
-        }
+        state.prune_commands_for_state();
         if !payload.exchange {
             return json!({"ok":true});
         }
@@ -651,7 +707,40 @@ mod tests {
     }
 
     fn event(mouse: bool) -> WatchCommand {
-        WatchCommand { addr:"band".into(), payload: if mouse {"click"} else {"pause"}.into(), mouse, at_ms:1000 }
+        WatchCommand { addr:"band".into(), payload: if mouse {"click"} else {"pause"}.into(), mouse, allow_idle:false, at_ms:1000 }
+    }
+
+    #[test]
+    fn idle_focus_start_and_stop_are_delivered() {
+        let mut s = connected();
+        s.running = false;
+        s.mouse = false;
+        s.commands.push_back(WatchCommand {
+            addr: "band".into(),
+            payload: r#"{"op":"focus_start"}"#.into(),
+            mouse: false,
+            allow_idle: true,
+            at_ms: 1000,
+        });
+        // 手机端回报未运行状态时，空闲启停命令不能被清掉
+        s.prune_commands_for_state();
+        let out = s.take_commands(1500);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["payload"], r#"{"op":"focus_start"}"#);
+        // 同时排队的暂停命令在未运行状态下被丢弃，只留启停命令
+        s.commands.push_back(event(false));
+        s.commands.push_back(WatchCommand {
+            addr: "band".into(),
+            payload: r#"{"op":"focus_stop"}"#.into(),
+            mouse: false,
+            allow_idle: true,
+            at_ms: 1000,
+        });
+        s.prune_commands_for_state();
+        assert_eq!(s.commands.len(), 1);
+        assert!(s.commands[0].allow_idle);
+        // 超过 4 秒同样过期
+        assert!(s.take_commands(5100).is_empty());
     }
 
     #[test]

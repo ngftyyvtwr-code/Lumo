@@ -2,7 +2,7 @@
 
 一个用 Flutter 写的安卓手机端 AI Agent 客户端（原名「随身智能体 · PocketAgent」）：把「会话、流式对话、工具调用审批、模型渠道、主机切换」搬到手机上，并在此基础上做了无障碍屏幕操作、Skydive DSL 自动执行、专注模式识题 + 手环答案推送、腕上触控板、超级岛通知等扩展。模型请求直连你自己配置的 OpenAI 兼容服务，App 不做中转。
 
-- 版本：1.9.4+54
+- 版本：1.9.7+57
 - 包名：`com.pocketagent.pocket_agent`
 - Flutter：3.50.4（Dart 3.14.4）
 - 最低系统：Android 8.0（minSdk 26）
@@ -27,6 +27,7 @@
 | 长期记忆 | 「记住……」自动写入长期记忆，新对话自动带上；可在记忆页手动增删 |
 | 外观 | 跟随系统 / 纯白 / 纯黑 三套主题，字号缩放 85%–130%，全部本地持久化 |
 | 通知与保活 | 任务状态通知、前台保活服务、锁屏时快速停止当前任务 |
+| 深层权限（Shizuku 式） | 设置页「深层权限（Shizuku 式）」卡片（`ShizukuSupport.kt` / `lib/shizuku_bridge.dart` / `lib/widgets/shizuku_card.dart`）：借系统「无线调试」经 Shizuku 授权获得 shell（uid 2000）级能力，提供「系统无线调试」跳转、「深层权限自检」（`id` + `screencap`）、「深权开启无障碍」、「纯画面采集自检」（无障碍关闭时经 Shizuku `screencap` 截屏，返回 `1080×2400 · ~220–235KB · via:shizuku`，无需开启无障碍） |
 
 ### 手机操作（需开启无障碍服务）
 
@@ -54,8 +55,8 @@
 
 | 模块 | 说明 |
 |---|---|
-| 专注模式 | 通过 MediaProjection 屏幕共享前台服务（`FocusCaptureService`）+ ML Kit 中英文 OCR 识别屏幕上的题目 → 调用已配置的模型解题 → 把答案推到手机通知 / 手环 |
-| 手环联动 | 内置 AstroBox 插件桥接（`lib/astrobox_bridge.dart` → `127.0.0.1:42873`），由 `astrobox-bridge/` 下的 AstroBox 插件把手环答案通知发给手环，并接收手环快应用发来的「暂停 / 继续」专注指令与腕上消息；手环快应用源码见 `watch-app/`（小米手环 9 Pro 快应用 1.2.5） |
+| 专注模式 | 前台服务（`FocusCaptureService`）+ ML Kit 中英文 OCR 识别屏幕上的题目 → 调用已配置的模型解题 → 把答案推到手机通知 / 手环。读屏方式二选一：「无障碍截图」（免投屏、不弹系统授权，默认，Android 11+）/「系统屏幕共享」（MediaProjection 兜底，需系统授权框）；「专注时禁用悬浮窗」开关（默认开）：运行期间隐藏并拦截 Lumo 的悬浮光标等悬浮窗，关闭专注模式后自动恢复 |
+| 手环联动 | 内置 AstroBox 插件桥接（`lib/astrobox_bridge.dart` → `127.0.0.1:42873`），由 `astrobox-bridge/` 下的 AstroBox 插件（v1.3.8）把手环答案通知发给手环，并接收手环快应用发来的「开启 / 关闭专注模式」「暂停 / 继续」指令与腕上消息：手环发 `focus_start` 时（读屏方式为无障碍截图且无障碍已开）可直接免弹窗开启专注模式，`focus_stop` 直接关闭，空闲时也保持低频轮询；手环快应用源码见 `watch-app/`（小米手环 9 Pro 快应用 1.2.6，消息模式页带「开启专注模式」「关闭专注模式」按钮） |
 | 腕上触控板 | 设置 → 手表鼠标：手机屏幕出现无障碍悬浮光标，并在 `18765` 端口开局域网 HTTP 服务，手表/手环浏览器打开即当作触控板遥控手机（移动、单击、长按、双击、滚动、返回等） |
 
 ### 通知与生态扩展
@@ -98,6 +99,7 @@
 │       │   ├── WatchFocusBridge.kt          # 手环快应用专注控制通道
 │       │   ├── HyperIsland.kt / HyperIslandNotification.kt # 超级岛状态查询与通知扩展
 │       │   ├── ScreenOcr.kt                 # ML Kit 屏幕 OCR（文字回执）
+│       │   ├── ShizukuSupport.kt            # 深层权限：Shizuku shell 截屏 / 改系统设置
 │       │   ├── TaskNotifier.kt / TaskControlService.kt / ControlActionReceiver.kt
 │       │   └── KeyStoreCrypto.kt            # Android Keystore 加解密
 │       ├── res/
@@ -105,12 +107,12 @@
 │   ├── app/proguard-rules.pro        # 保留 ML Kit ComponentRegistrar 的构造器（R8 full mode 防裁）
 │   └── app/build.gradle.kts
 ├── assets/app_icon.png              # 1024×1024 图标
-├── astrobox-bridge/                 # AstroBox 手环联动插件（Rust / WASM，v1.3.7）
+├── astrobox-bridge/                 # AstroBox 手环联动插件（Rust / WASM，v1.3.8）
 │   ├── src/lib.rs
 │   ├── wit/                         # AstroBox 插件 WIT 接口
 │   ├── manifest.json
 │   └── Cargo.toml
-├── watch-app/                       # 手环快应用（Vela / 小米手环 9 Pro，v1.2.5）
+├── watch-app/                       # 手环快应用（Vela / 小米手环 9 Pro，v1.2.6）
 │   ├── src/pages/index/index.ux     # 腕上助手界面（消息、专注控制、腕上鼠标）
 │   ├── src/manifest.json
 │   └── package.json
@@ -129,12 +131,13 @@
 │   ├── watch_mouse.dart             # 腕上触控板封装
 │   ├── astrobox_bridge.dart         # AstroBox 插件桥接（127.0.0.1:42873）
 │   ├── focus_mode_bridge.dart       # 专注模式通道
+│   ├── shizuku_bridge.dart          # 深层权限（Shizuku）通道
 │   ├── workbuddy_*.dart             # WorkBuddy UI 驱动通道
 │   ├── skydive/                     # DSL 解析、执行器、快照、安全闸、出牌决策
 │   ├── plugins/netpen_plugin.dart   # NetPen 插件桥接（127.0.0.1:8799）
 │   ├── pages/                       # 聊天页、设置页、会话抽屉、记忆页、技能页等
-│   └── widgets/                     # Markdown 渲染、消息项、审批面板、输入区、专注卡片
-├── test/                            # 单元测试（权限策略、应用切换、DSL、安全、OCR 回执、手环同步等 133 项）
+│   └── widgets/                     # Markdown 渲染、消息项、审批面板、输入区、专注卡片、深层权限卡片
+├── test/                            # 单元测试（权限策略、应用切换、DSL、安全、OCR 回执、手环同步等 139 项）
 ├── pubspec.yaml
 └── README.md
 ```
@@ -186,8 +189,9 @@ flutter build apk --release --split-per-abi   # 按 ABI 拆分，ARM64 体积更
    - Kimi：`https://api.moonshot.cn/v1`，模型 `moonshot-v1-8k`
 3. 点「拉取模型」→ 选择模型 → 保存（会显示连通延迟）
 4. 需要操作手机时，在「屏幕操作（无障碍）」里开启 Lumo 的无障碍服务；之后在对话中让助手点屏幕、打开应用等，每一步高危操作都会弹出审批
-5. 专注模式：设置 → 「专注模式（识题 → 手环答案）」开启，按提示授予屏幕共享；装有 `astrobox-bridge` 插件的 AstroBox 会把答案发到手环
+5. 专注模式：设置 → 「专注模式（识题 → 手环答案）」→ 选读屏方式（默认「无障碍截图」免投屏：需开启 Lumo 无障碍；「系统屏幕共享」会弹系统授权框）→ 开启；装有 `astrobox-bridge` 插件的 AstroBox 会把答案发到手环。手环消息模式里可「开启 / 关闭专注模式」；「专注时禁用悬浮窗」默认开，运行期间隐藏并拦截悬浮光标，关闭专注模式后恢复
 6. 腕上触控板：设置 → 「手表鼠标（腕上触控板）」开启后，手环/手表浏览器打开 `http://<手机IP>:18765`
+7. 深层权限（可选）：装 Shizuku 并用系统「无线调试」启动服务 → 设置 → 「深层权限（Shizuku 式）」→「授权 Lumo」；之后可用「深权开启无障碍」，或在无障碍关闭时用「纯画面采集自检」验证 Shizuku 截屏（免开无障碍）
 
 ### 腕上触控板 HTTP 接口
 

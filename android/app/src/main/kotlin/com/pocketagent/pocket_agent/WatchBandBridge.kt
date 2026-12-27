@@ -215,8 +215,11 @@ object WatchBandBridge {
             val op = args.optString("op", args.optString("cmd", ""))
             if (op.isEmpty()) return
             lastOp = op
-            val resp = if (op in setOf("focus_pause", "focus_resume", "focus_status", "pause", "resume")) {
-                FocusCaptureService.handleWatchCommand(text)
+            val resp = if (op in setOf(
+                "focus_pause", "focus_resume", "focus_status", "pause", "resume",
+                "focus_start", "focus_stop"
+            )) {
+                FocusCaptureService.handleWatchCommand(text, appCtx)
             } else WatchMouse.executeCommand(op, args)
             // move 频率高（~20 次/秒），只在失败时回包；其余指令都回包便于手环显示状态
             if (op.lowercase() != "move") {

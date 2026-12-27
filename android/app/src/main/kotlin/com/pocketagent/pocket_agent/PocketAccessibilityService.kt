@@ -763,6 +763,58 @@ class PocketAccessibilityService : AccessibilityService() {
         )
     }
 
+    /// 专注模式免投屏读屏：用无障碍截图取一帧 ARGB_8888 位图（不需要系统屏幕共享授权）。
+    /// 回调在主线程；失败时 bitmap 为 null，errorCode 含义同 [takeShot] 的错误码（-1 表示调用异常/系统过低）。
+    fun takeFocusScreenshot(callback: (Bitmap?, Int) -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) {
+            callback(null, -1)
+            return
+        }
+        val main = Handler(Looper.getMainLooper())
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(bmp: Bitmap?, code: Int) {
+            if (replied.compareAndSet(false, true)) callback(bmp, code)
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        var bmp: Bitmap? = null
+                        try {
+                            val buffer = result.hardwareBuffer
+                            val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                            bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            buffer.close()
+                        } catch (_: Throwable) {
+                            bmp = null
+                        }
+                        finish(bmp, if (bmp == null) -1 else 0)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        finish(null, errorCode)
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            finish(null, -1)
+            return
+        }
+        main.postDelayed({ finish(null, -2) }, 6000)
+    }
+
+    fun describeScreenshotError(errorCode: Int): String = when (errorCode) {
+        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "截图太频繁（系统限制约 1 秒一次）"
+        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "无障碍服务没有截图权限，请在系统设置里关闭再重新开启 Lumo 无障碍"
+        ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "当前页面禁止截图（安全窗口）"
+        ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "无效的显示"
+        -1 -> "无障碍截图调用失败"
+        -2 -> "无障碍截图超时"
+        else -> "系统拒绝截图（code $errorCode）"
+    }
+
     /// 系统 / 输入按键（Skydive DSL 的 key 动词与 type 的 then 修饰符）：
     /// BACK / HOME / RECENT 走系统全局动作；ENTER / DEL 作用于当前聚焦的输入框；TAB 不支持。
     fun key(name: String): String {

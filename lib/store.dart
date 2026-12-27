@@ -49,6 +49,12 @@ class AppStore extends ChangeNotifier {
   double fontScale = 1.0;
   bool watchAutoSync = true;
 
+  /// 专注模式读屏方式：accessibility（无障碍截图，默认）| projection（系统屏幕共享）
+  String focusCaptureMode = 'accessibility';
+
+  /// 专注模式运行期间禁用 Lumo 悬浮窗（悬浮光标等），默认开启
+  bool focusBlockOverlays = true;
+
   /// 思考强度：auto（不传，跟随模型默认）| none | low | medium | high
   String thinkingEffort = 'none';
 
@@ -150,6 +156,8 @@ class AppStore extends ChangeNotifier {
         themeMode = (j['themeMode'] ?? 'system') as String;
         fontScale = (j['fontScale'] as num?)?.toDouble() ?? 1.0;
         watchAutoSync = (j['watchAutoSync'] as bool?) ?? true;
+        focusCaptureMode = (j['focusCaptureMode'] == 'projection') ? 'projection' : 'accessibility';
+        focusBlockOverlays = (j['focusBlockOverlays'] ?? true) == true;
         thinkingEffort = (j['thinkingEffort'] ?? 'none') as String;
         autoApproveAllTools = (j['autoApproveAll'] ?? false) == true;
         permissionMode = j.containsKey('permissionMode')
@@ -194,6 +202,9 @@ class AppStore extends ChangeNotifier {
       skillsSeeded = true;
     }
     loaded = true;
+    // 把已保存的专注模式偏好同步给原生侧（启动时原生据此选择读屏通道 / 是否禁用悬浮窗）
+    FocusModeBridge.setCapturePreference(focusCaptureMode);
+    FocusModeBridge.setOverlayBlock(focusBlockOverlays);
     _syncSafetyGlobals();
     if (sessions.isEmpty) {
       sessions.add(ChatSession(id: newId()));
@@ -268,6 +279,8 @@ class AppStore extends ChangeNotifier {
       'themeMode': themeMode,
       'fontScale': fontScale,
       'watchAutoSync': watchAutoSync,
+      'focusCaptureMode': focusCaptureMode,
+      'focusBlockOverlays': focusBlockOverlays,
       'thinkingEffort': thinkingEffort,
       'autoApproveAll': autoApproveAllTools,
       'permissionMode': permissionMode,
@@ -434,6 +447,23 @@ class AppStore extends ChangeNotifier {
     if (watchAutoSync == v) return;
     watchAutoSync = v;
     FocusModeBridge.syncEnabled(v);
+    save();
+    notifyListeners();
+  }
+
+  void setFocusCaptureMode(String mode) {
+    final m = mode == 'projection' ? 'projection' : 'accessibility';
+    if (focusCaptureMode == m) return;
+    focusCaptureMode = m;
+    FocusModeBridge.setCapturePreference(m);
+    save();
+    notifyListeners();
+  }
+
+  void setFocusBlockOverlays(bool v) {
+    if (focusBlockOverlays == v) return;
+    focusBlockOverlays = v;
+    FocusModeBridge.setOverlayBlock(v);
     save();
     notifyListeners();
   }

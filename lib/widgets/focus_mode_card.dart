@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../focus_mode_bridge.dart';
 import '../store.dart';
@@ -22,6 +23,9 @@ class _FocusModeCardState extends State<FocusModeCard>
   bool _running = false;
   bool _paused = false;
   bool _refreshing = false;
+  bool _probing = false;
+  String _captureMode = '';
+  String _preferredMode = 'accessibility';
   Timer? _timer;
   String _status = '专注模式已关闭';
   String _islandStatus = '正在检测小米超级岛…';
@@ -35,6 +39,7 @@ class _FocusModeCardState extends State<FocusModeCard>
   @override
   void initState() {
     super.initState();
+    _preferredMode = widget.store.focusCaptureMode;
     WidgetsBinding.instance.addObserver(this);
     _activate();
   }
@@ -70,14 +75,17 @@ class _FocusModeCardState extends State<FocusModeCard>
       final running = await FocusModeBridge.isRunning();
       final paused = running && await FocusModeBridge.isPaused();
       final delivery = running && !paused ? await FocusModeBridge.deliveryStatus() : '';
+      final mode = running ? await FocusModeBridge.captureMode() : '';
       if (!mounted || _busy) return;
       final status = !running
           ? (_hasModel ? '专注模式已关闭' : '先配置一个模型渠道和 API Key')
           : paused ? '已暂停识别，可从手机或手环继续'
-          : delivery.isNotEmpty ? delivery : '正在识别，回答将发到手环';
+          : delivery.isNotEmpty ? delivery
+          : mode == 'accessibility' ? '免投屏识别中，回答将发到手环'
+          : '正在识别，回答将发到手环';
       if (quick) {
-        if (running != _running || paused != _paused || status != _status) {
-          setState(() { _running = running; _paused = paused; _status = status; });
+        if (running != _running || paused != _paused || status != _status || mode != _captureMode) {
+          setState(() { _running = running; _paused = paused; _status = status; _captureMode = mode; });
         }
         return;
       }
@@ -103,6 +111,7 @@ class _FocusModeCardState extends State<FocusModeCard>
                     : '超级岛：已就绪，专注模式运行状态会显示在岛上';
         _paused = paused;
         _status = status;
+        _captureMode = mode;
       });
     } catch (_) {
       if (!mounted) return;
@@ -112,6 +121,18 @@ class _FocusModeCardState extends State<FocusModeCard>
         _status = '当前设备暂不支持屏幕读取';
       });
     } finally { _refreshing = false; }
+  }
+
+  void _selectCaptureMode(String mode) {
+    if (_busy || _running) return;
+    if (_preferredMode == mode) return;
+    widget.store.setFocusCaptureMode(mode);
+    setState(() => _preferredMode = mode);
+  }
+
+  void _toggleBlockOverlays(bool v) {
+    widget.store.setFocusBlockOverlays(v);
+    setState(() {});
   }
 
   Future<void> _pauseOrResume() async {
@@ -151,6 +172,37 @@ class _FocusModeCardState extends State<FocusModeCard>
     }
   }
 
+  Future<void> _runProbe() async {
+    if (_probing) return;
+    setState(() => _probing = true);
+    Map<String, dynamic> res;
+    try {
+      res = await FocusModeBridge.probeAccessibilityRead();
+    } catch (e) {
+      res = <String, dynamic>{'ok': false, 'error': '调用失败：$e'};
+    }
+    if (!mounted) return;
+    setState(() => _probing = false);
+    final ok = res['ok'] == true;
+    final text = (res['text'] ?? '').toString();
+    final body = ok
+        ? '通道：无障碍截图（免投屏）\n耗时：${res['ms']}ms\n尺寸：${res['width']}×${res['height']}\n识别到 ${res['chars']} 字：\n${text.isEmpty ? '（未识别到文字）' : text}'
+        : '失败：${res['error'] ?? '未知错误'}';
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ok ? '免投屏读屏正常' : '免投屏读屏失败'),
+        content: SingleChildScrollView(child: SelectableText(body)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _setRunning(bool enabled) async {
     if (_busy) return;
     if (enabled && !widget.store.watchAutoSync) {
@@ -164,7 +216,7 @@ class _FocusModeCardState extends State<FocusModeCard>
 
     setState(() {
       _busy = true;
-      _status = enabled ? '等待系统屏幕共享授权…' : '正在停止专注模式…';
+      _status = enabled ? '正在启动屏幕读取…' : '正在停止专注模式…';
     });
     try {
       if (!enabled) {
@@ -172,6 +224,7 @@ class _FocusModeCardState extends State<FocusModeCard>
         if (!mounted) return;
         setState(() {
           _running = false;
+          _captureMode = '';
           _status = '专注模式已关闭';
         });
         return;
@@ -194,20 +247,27 @@ class _FocusModeCardState extends State<FocusModeCard>
       }
       final paused = running && await FocusModeBridge.isPaused();
       final info = await FocusModeBridge.deliveryStatus();
+      final mode = running ? await FocusModeBridge.captureMode() : '';
       if (!mounted) return;
       setState(() {
         _running = running;
         _paused = paused;
+        _captureMode = mode;
         _status = running
             ? paused ? '已暂停识别，可从手机或手环继续'
-                : info.isNotEmpty ? info : '正在识别，回答将发到手环'
+                : info.isNotEmpty ? info
+                : mode == 'accessibility' ? '免投屏识别中，回答将发到手环'
+                : '正在识别，回答将发到手环'
             : info.isNotEmpty ? info : '未能启动屏幕读取，请重新开启';
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
+      final msg = e is PlatformException && (e.message ?? '').isNotEmpty
+          ? e.message!
+          : '未能启动专注模式，请检查系统授权和模型渠道';
       setState(() {
         _running = false;
-        _status = '未能启动专注模式，请检查系统授权和模型渠道';
+        _status = msg;
       });
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -271,6 +331,109 @@ class _FocusModeCardState extends State<FocusModeCard>
                 ),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.only(left: 24, top: 6, right: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '读屏方式',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment<String>(
+                          value: 'accessibility',
+                          label: Text('无障碍截图'),
+                          icon: Icon(Icons.accessibility_new, size: 16),
+                        ),
+                        ButtonSegment<String>(
+                          value: 'projection',
+                          label: Text('系统屏幕共享'),
+                          icon: Icon(Icons.cast_connected, size: 16),
+                        ),
+                      ],
+                      selected: <String>{_preferredMode},
+                      onSelectionChanged: (_running || _busy)
+                          ? null
+                          : (selection) => _selectCaptureMode(selection.first),
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _preferredMode == 'accessibility'
+                        ? '无障碍截图：免投屏、不弹系统授权，需开启 Lumo 无障碍服务（Android 11+）。'
+                        : '系统屏幕共享：开启时会弹系统授权框并显示投屏/录屏状态图标，不依赖无障碍服务。',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.4,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (_running || _busy)
+                    Text(
+                      '关闭专注模式后可切换读屏方式',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 24, top: 2, right: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '专注时禁用悬浮窗',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                        Text(
+                          '运行期间隐藏 Lumo 的悬浮光标等悬浮窗，关闭专注模式后恢复',
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: widget.store.focusBlockOverlays,
+                    onChanged: _toggleBlockOverlays,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 24, top: 2),
+              child: TextButton(
+                onPressed: _probing ? null : _runProbe,
+                child: Text(_probing ? '正在读取屏幕…' : '免投屏读屏自检'),
+              ),
+            ),
             if (_showHyperIslandQaButton)
               Padding(
                 padding: const EdgeInsets.only(left: 24, top: 2),
@@ -297,7 +460,7 @@ class _FocusModeCardState extends State<FocusModeCard>
             Padding(
               padding: const EdgeInsets.only(left: 28, right: 4),
               child: Text(
-                '手环连接后，应用将识别到的问题发给当前模型，回答经 AstroBox 发送。断开手环或关闭消息同步后暂停识别，系统屏幕共享仍会保持，直至关闭专注模式。',
+                '手环连接后，应用将识别到的问题发给当前模型，回答经 AstroBox 发送。断开手环或关闭消息同步后暂停识别，屏幕读取会保持，直至关闭专注模式。',
                 style: TextStyle(
                   fontSize: 11.5,
                   height: 1.45,
@@ -309,7 +472,9 @@ class _FocusModeCardState extends State<FocusModeCard>
             Padding(
               padding: const EdgeInsets.only(left: 28, right: 4),
               child: Text(
-                '每次开启都需系统屏幕共享授权（若系统提供范围选择，请选“整个屏幕”）；系统会显示媒体投影状态提示，位置取决于通知授权和厂商设置。可在本页关闭。',
+                (_running ? _captureMode == 'accessibility' : _preferredMode == 'accessibility')
+                    ? '当前选择「无障碍截图」：不弹屏幕共享授权，也不显示投屏状态图标，需保持 Lumo 无障碍开启；关闭专注模式后可切换为「系统屏幕共享」。'
+                    : '当前选择「系统屏幕共享」：开启时会弹出系统授权框（若系统提供范围选择，请选“整个屏幕”），并会显示投屏/录屏状态图标；关闭专注模式后可切换读屏方式。',
                 style: TextStyle(
                   fontSize: 11,
                   height: 1.4,
