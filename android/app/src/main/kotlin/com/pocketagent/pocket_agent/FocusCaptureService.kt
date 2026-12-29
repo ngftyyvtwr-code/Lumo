@@ -1,6 +1,11 @@
 package com.pocketagent.pocket_agent
 
+import android.app.KeyguardManager
 import android.app.Notification
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.PowerManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -47,7 +52,21 @@ class FocusCaptureService : Service() {
         const val EXTRA_CAPTURE_MODE = "focus_capture_mode"
         const val MODE_ACCESSIBILITY = "accessibility"
         const val MODE_PROJECTION = "projection"
-        private const val FRAME_INTERVAL_MS = 2_200L
+        fun resourceStatus(): Map<String, Any> {
+            val service = activeService
+            val budget = service?.budget
+            return mapOf(
+                "mode" to when {
+                    service == null || !isRunning -> "off"
+                    isPaused -> "safe"
+                    else -> budget?.mode.orEmpty()
+                },
+                "intervalMs" to if (isRunning && !isPaused) budget?.intervalMs ?: 0L else 0L,
+                "reason" to if (isPaused) service?.pauseReason.orEmpty() else budget?.reason.orEmpty(),
+                "frames" to (service?.frameCount ?: 0L),
+                "checks" to (service?.tickCount ?: 0L),
+            )
+        }
 
         private const val CHANNEL_ID = "focus_mode_capture_island_v2"
         private const val NOTIFICATION_ID = 7417
@@ -107,6 +126,12 @@ class FocusCaptureService : Service() {
             }
         }
 
+        fun accessibilityLost() {
+            if (captureMode == MODE_ACCESSIBILITY) {
+                activeService?.pauseForPrivacy("无障碍服务已断开，请恢复授权后手动继续")
+            }
+        }
+
         fun connectionChanged() {
             val service = activeService ?: return
             if (!isRunning) return
@@ -124,7 +149,8 @@ class FocusCaptureService : Service() {
         fun displayStatus(): String {
             val bridge = WatchFocusBridge.diagnostics()
             return when {
-                !isRunning || isPaused -> deliveryStatus
+                !isRunning -> deliveryStatus
+                isPaused -> activeService?.pauseReason.orEmpty()
                 !syncEnabled -> "手环消息已关闭，已停止识别"
                 !bridge.optBoolean("reachable") -> "等待 AstroBox 插件响应，暂不识别"
                 bridge.optBoolean("multiple") -> "连接了多台设备，请在 AstroBox 只保留目标手环"
@@ -319,7 +345,55 @@ class FocusCaptureService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var lastFrameAt = 0L
+    @Volatile private var lastFrameAt = 0L
+    @Volatile private var frameCount = 0L
+    @Volatile private var tickCount = 0L
+    @Volatile private var pauseReason = ""
+    @Volatile private var budget = FocusResourcePolicy.evaluate(true, false, false, -1, 0)
+    @Volatile private var lastBudgetAt = -1L
+
+    private val privacyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                pauseForPrivacy("屏幕已关闭或锁定，请解锁后手动继续")
+            } else if (isRunning && !isPaused) {
+                refreshBudget(SystemClock.elapsedRealtime(), force = true)
+            }
+        }
+    }
+
+    private fun refreshBudget(now: Long, force: Boolean = false): Boolean {
+        if (force || lastBudgetAt < 0L || now - lastBudgetAt >= 2_000L) {
+            val manager = getSystemService(PowerManager::class.java)
+            val keyguard = getSystemService(KeyguardManager::class.java)
+            val thermal = if (Build.VERSION.SDK_INT >= 29) {
+                runCatching { manager.currentThermalStatus }.getOrDefault(0)
+            } else 0
+            val battery = runCatching {
+                getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }.getOrDefault(-1)
+            budget = FocusResourcePolicy.evaluate(
+                manager.isInteractive, keyguard.isKeyguardLocked, manager.isPowerSaveMode, battery, thermal)
+            lastBudgetAt = now
+        }
+        if (budget.blocked) {
+            if (isPaused) pauseReason = budget.reason else pauseForPrivacy(budget.reason)
+            return false
+        }
+        return true
+    }
+
+    private fun mayRead(): Boolean = isRunning && activeService === this && !isPaused &&
+        syncEnabled && WatchFocusBridge.readyForDelivery()
+
+    private fun beginFrame(now: Long): Boolean {
+        if (!mayRead() || !budget.due(now, lastFrameAt) || processingFrame.get()) return false
+        if (!refreshBudget(now, force = true) || !budget.due(now, lastFrameAt) || !mayRead()) return false
+        if (!processingFrame.compareAndSet(false, true)) return false
+        lastFrameAt = now
+        frameCount++
+        return true
+    }
     private val epoch = java.util.concurrent.atomic.AtomicInteger()
     @Volatile private var lastQuestionAt = 0L
     @Volatile private var lastQuestionText = ""
@@ -335,39 +409,49 @@ class FocusCaptureService : Service() {
         }
     }
 
-    /** 无障碍截图的节拍器：每 ~0.65s 看一次能不能截（真正截屏间隔由 lastFrameAt 限制在 2.2s 以上）。 */
+    // A paused service does not poll. Resume explicitly schedules the next check.
     private val accessibilityTick = object : Runnable {
         override fun run() {
-            if (!isRunning || captureMode != MODE_ACCESSIBILITY) return
-            grabAccessibilityFrame()
-            captureHandler.postDelayed(this, 650L)
+            if (!isRunning || isPaused || activeService !== this@FocusCaptureService ||
+                captureMode != MODE_ACCESSIBILITY) return
+            tickCount++
+            val now = SystemClock.elapsedRealtime()
+            if (!refreshBudget(now)) return
+            if (beginFrame(now)) grabAccessibilityFrame()
+            if (!isRunning || isPaused) return
+            val delay = if (!mayRead()) FocusResourcePolicy.IDLE_MS
+                else (lastFrameAt + budget.intervalMs - now).coerceAtLeast(1_000L)
+            captureHandler.removeCallbacks(this)
+            captureHandler.postDelayed(this, delay)
         }
     }
 
     private fun grabAccessibilityFrame() {
-        val now = SystemClock.elapsedRealtime()
-        if (!isRunning || isPaused || !syncEnabled || !WatchFocusBridge.readyForDelivery() ||
-            now - lastFrameAt < FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) return
         val svc = PocketAccessibilityService.instance
         if (svc == null) {
             processingFrame.set(false)
-            deliveryStatus = "无障碍服务已断开，请重新开启专注模式"
+            pauseForPrivacy("无障碍服务已断开，请恢复授权后手动继续")
             return
         }
-        lastFrameAt = now
         val frameEpoch = epoch.get()
         svc.takeFocusScreenshot { bmp, code ->
             if (bmp == null) {
                 processingFrame.set(false)
                 if (isRunning && !isPaused && activeService === this && epoch.get() == frameEpoch) {
                     if (code != android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                        deliveryStatus = "免投屏读屏失败：" + svc.describeScreenshotError(code)
+                        when (code) {
+                            android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                pauseForPrivacy("当前窗口受保护，请离开后手动继续")
+                            android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                pauseForPrivacy("截图权限已失效，请恢复授权后手动继续")
+                            else -> deliveryStatus = "免投屏读屏失败：" + svc.describeScreenshotError(code)
+                        }
                     }
                 }
                 return@takeFocusScreenshot
             }
-            captureHandler.post {
-                if (!isRunning || captureMode != MODE_ACCESSIBILITY || activeService !== this) {
+            val accepted = captureHandler.post {
+                if (!mayRead() || captureMode != MODE_ACCESSIBILITY || epoch.get() != frameEpoch) {
                     bmp.recycle()
                     processingFrame.set(false)
                     return@post
@@ -380,6 +464,10 @@ class FocusCaptureService : Service() {
                     return@post
                 }
                 runOcr(scaled, frameEpoch)
+            }
+            if (!accepted) {
+                bmp.recycle()
+                processingFrame.set(false)
             }
         }
     }
@@ -403,6 +491,16 @@ class FocusCaptureService : Service() {
             chineseRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
         } catch (_: Exception) {
             deliveryStatus = "文字识别组件初始化失败，请重新打开专注模式"
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            addAction(Intent.ACTION_BATTERY_LOW)
+            addAction(Intent.ACTION_BATTERY_OKAY)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(privacyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(privacyReceiver, filter)
         }
         createNotificationChannel()
         WatchFocusBridge.start(applicationContext)
@@ -432,6 +530,7 @@ class FocusCaptureService : Service() {
             captureMode = if (useAccessibility) MODE_ACCESSIBILITY else MODE_PROJECTION
             startAsForeground()
             check(::latinRecognizer.isInitialized && ::chineseRecognizer.isInitialized)
+            check(refreshBudget(SystemClock.elapsedRealtime(), force = true)) { budget.reason }
 
             if (useAccessibility) {
                 isPaused = false
@@ -504,12 +603,10 @@ class FocusCaptureService : Service() {
         } ?: return
 
         val now = SystemClock.elapsedRealtime()
-        if (!isRunning || isPaused || !syncEnabled || !WatchFocusBridge.readyForDelivery() ||
-            now - lastFrameAt < FRAME_INTERVAL_MS || !processingFrame.compareAndSet(false, true)) {
+        if (!beginFrame(now)) {
             image.close()
             return
         }
-        lastFrameAt = now
         val frameEpoch = epoch.get()
 
         val bitmap = try {
@@ -529,6 +626,11 @@ class FocusCaptureService : Service() {
     /** 对一帧已缩放的屏幕位图跑 OCR，并通过现有链路识别题目、请求模型、发送答案。 */
     private fun runOcr(bitmap: Bitmap, frameEpoch: Int) {
         fun current() = isRunning && !isPaused && syncEnabled && activeService === this && epoch.get() == frameEpoch
+        if (!current()) {
+            bitmap.recycle()
+            processingFrame.set(false)
+            return
+        }
         try {
             val input = InputImage.fromBitmap(bitmap, 0)
             val latinTask = latinRecognizer.process(input)
@@ -549,13 +651,13 @@ class FocusCaptureService : Service() {
                         try {
                             if (!current() || !WatchFocusBridge.readyForDelivery()) return@execute
                             deliveryStatus = "已识别问题，正在等待模型回答"
-                            val answer = askCurrentModel(question)
+                            val answer = askCurrentModel(question, ::current)
                             if (!current()) return@execute
                             val result = when {
                                 answer.isNullOrBlank() -> "模型未返回回答，请检查所选渠道"
                                 answer.contains("NO_QUESTION", ignoreCase = true) -> "等待新的问题"
                                 !WatchFocusBridge.readyForDelivery() -> "手环已断开，本次回答未发送"
-                                else -> sendToAstroBox(answer)
+                                else -> sendToAstroBox(answer, ::current)
                             }
                             if (current()) deliveryStatus = result
                         } catch (_: Exception) {
@@ -660,7 +762,7 @@ class FocusCaptureService : Service() {
         return ModelConfig(baseUrl, apiKey, model)
     }
 
-    private fun askCurrentModel(screenText: String): String? {
+    private fun askCurrentModel(screenText: String, current: () -> Boolean): String? {
         val config = currentModel() ?: return null
         var base = config.baseUrl.trimEnd('/')
         if (base.endsWith("/chat/completions")) {
@@ -689,13 +791,16 @@ class FocusCaptureService : Service() {
         val connection = URL("$base/chat/completions").openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "POST"
+            connection.instanceFollowRedirects = false
             connection.connectTimeout = 15_000
             connection.readTimeout = 60_000
             connection.doOutput = true
             connection.setRequestProperty("Authorization", "Bearer ${config.apiKey}")
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.setRequestProperty("Accept", "application/json")
+            if (!current() || !mayRead()) return null
             connection.outputStream.use { output ->
+                if (!current() || !mayRead()) return null
                 output.write(payload.toString().toByteArray(StandardCharsets.UTF_8))
             }
             if (connection.responseCode !in 200..299) return null
@@ -713,8 +818,8 @@ class FocusCaptureService : Service() {
         }
     }
 
-    private fun sendToAstroBox(answer: String): String {
-        if (!isRunning || isPaused || !syncEnabled) return "已取消发送"
+    private fun sendToAstroBox(answer: String, current: () -> Boolean): String {
+        if (!current() || !mayRead()) return "已取消发送"
         val compact = answer.replace(Regex("\\s+"), " ").trim()
         if (compact.isEmpty()) return "没有可发送的内容"
         val safeAnswer = truncateCodePoints(compact, 230)
@@ -732,8 +837,11 @@ class FocusCaptureService : Service() {
             connection.readTimeout = 5000
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            if (!isRunning || isPaused || !syncEnabled) return "已取消发送"
-            connection.outputStream.use { it.write(payload) }
+            if (!current() || !mayRead()) return "已取消发送"
+            connection.outputStream.use {
+                if (!current() || !mayRead()) return "已取消发送"
+                it.write(payload)
+            }
             when (connection.responseCode) {
                 in 200..299 -> {
                     val result = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
@@ -798,7 +906,7 @@ class FocusCaptureService : Service() {
     private fun notificationLine(): String = when {
         !isRunning && captureMode == MODE_PROJECTION -> "正在准备屏幕共享"
         !isRunning -> "正在准备读屏"
-        isPaused -> "已暂停识别，可从手机或手环继续"
+        isPaused -> pauseReason.ifBlank { "已暂停识别，可从手机或手环继续" }
         !syncEnabled || !WatchFocusBridge.readyForDelivery() -> displayStatus()
         captureMode == MODE_ACCESSIBILITY -> "正在免投屏识别屏幕，答案将发送到手环"
         else -> "正在识别屏幕，答案将发送到手环"
@@ -861,12 +969,21 @@ class FocusCaptureService : Service() {
         .put("message", message)
         .toString()
 
-    private fun handleWatchOperation(op: String): String {
+    @Synchronized private fun pauseForPrivacy(reason: String) {
+        if (!isRunning || activeService !== this || isPaused) return
+        pauseReason = reason
+        lastQuestionText = ""
+        lastQuestionAt = 0L
+        handleWatchOperation("pause")
+    }
+
+    @Synchronized private fun handleWatchOperation(op: String): String {
         when (op) {
             "focus_status", "status" -> return watchState(if (isRunning) if (isPaused) "已暂停" else "正在识别" else "专注模式未运行")
             "focus_pause", "pause" -> {
                 if (isRunning && !isPaused) {
                     isPaused = true
+                    captureHandler.removeCallbacks(accessibilityTick)
                     epoch.incrementAndGet()
                     WatchFocusBridge.refresh()
                     updateForegroundNotification()
@@ -875,9 +992,23 @@ class FocusCaptureService : Service() {
             }
             "focus_resume", "resume" -> {
                 if (isRunning && isPaused) {
+                    if (captureMode == MODE_ACCESSIBILITY && PocketAccessibilityService.instance == null) {
+                        pauseReason = "无障碍服务已断开，请恢复授权后手动继续"
+                        updateForegroundNotification()
+                        return watchOpReply(false, true, true, pauseReason)
+                    }
+                    if (!refreshBudget(SystemClock.elapsedRealtime(), force = true)) {
+                        updateForegroundNotification()
+                        return watchOpReply(false, true, true, pauseReason)
+                    }
+                    pauseReason = ""
                     epoch.incrementAndGet()
                     deliveryStatus = ""
                     isPaused = false
+                    if (captureMode == MODE_ACCESSIBILITY) {
+                        captureHandler.removeCallbacks(accessibilityTick)
+                        captureHandler.postDelayed(accessibilityTick, 400L)
+                    }
                     WatchFocusBridge.refresh()
                     lastQuestionAt = 0L
                     lastQuestionText = ""
@@ -926,6 +1057,7 @@ class FocusCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(privacyReceiver) }
         releaseCapture()
         if (activeService === this) activeService = null
         WatchBandBridge.stop()

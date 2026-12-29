@@ -44,6 +44,14 @@ class PhoneControlStatus {
   static const unsupported = PhoneControlStatus(enabled: false, running: false);
 }
 
+/// Active phone-control work must stop as soon as accessibility is disabled or
+/// the service is no longer bound. Non-phone chat work is unaffected.
+bool shouldStopForAccessibilityLoss({
+  required PhoneControlStatus status,
+  required bool taskActive,
+}) =>
+    taskActive && !status.ready;
+
 /// 启动时要检查的系统权限状态（无障碍 + 悬浮窗 + 相册 + 通知 + 电池优化白名单）
 class SystemPermStatus {
   /// 当前平台是否支持检查（仅 Android）
@@ -181,6 +189,29 @@ class PhoneControl {
   static Future<SystemPermStatus> requestMicPermission() =>
       _statusMethod('requestMicPermission');
 
+  static Future<bool> hasSpeechActivity() async {
+    try {
+      return await _ch.invokeMethod<bool>('hasSpeechActivity') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Starts the system's visible speech recognition activity after consent and
+  /// runtime mic permission. Returns a status map without retaining audio.
+  static Future<Map<String, dynamic>> recognizeSpeech() async {
+    try {
+      return await _ch.invokeMapMethod<String, dynamic>('recognizeSpeech') ??
+          const {'status': 'cancelled'};
+    } on PlatformException catch (e) {
+      return {'status': 'error', 'error': e.message ?? e.code};
+    } catch (e) {
+      return {'status': 'error', 'error': e.toString()};
+    }
+  }
+
   /// 应用预解析（不启动应用）：精确匹配包名与 label，歧义时返回 ambiguous 候选
   static Future<Map<String, dynamic>> resolveApp(String app,
       {bool allowSelf = false}) async {
@@ -227,25 +258,31 @@ class PhoneControl {
       if (stopped?.call() == true) break;
       await Future<void>.delayed(const Duration(milliseconds: 150));
       if (stopped?.call() == true) break;
-      final info = await foregroundAppInfo().timeout(
-          const Duration(milliseconds: 350), onTimeout: () => {});
+      final info = await foregroundAppInfo()
+          .timeout(const Duration(milliseconds: 350), onTimeout: () => {});
       current = (info['current'] ?? '').toString();
       hits = current.isNotEmpty && current == target ? hits + 1 : 0;
       if (hits >= 2) {
         return {...result, 'verified': true, 'current': current};
       }
     }
-    return {...result, 'ok': false, 'verified': false, 'current': current,
-      'dispatched': true, 'error': '已请求启动，但未确认目标应用在前台。请先检查当前页面和弹窗，不要重复启动。'};
+    return {
+      ...result,
+      'ok': false,
+      'verified': false,
+      'current': current,
+      'dispatched': true,
+      'error': '已请求启动，但未确认目标应用在前台。请先检查当前页面和弹窗，不要重复启动。'
+    };
   }
 
   /// 本机 OCR（ML Kit 中文 + 拉丁，离线可用）：识别截图/附图里的文字，
   /// 返回 JSON `{ok, text, lines:[{t,x,y}], chars}`，不依赖无障碍服务。
   /// 用于给不支持图片输入的纯文本模型（如 deepseek-flash）提供「截图文字回执」。
-  static Future<String> ocrImage(String path) => call('ocr', {'path': path}).timeout(
+  static Future<String> ocrImage(String path) =>
+      call('ocr', {'path': path}).timeout(
         const Duration(seconds: 12),
-        onTimeout: () =>
-            jsonEncode({'ok': false, 'error': '本机文字识别超时（12秒无回调）'}),
+        onTimeout: () => jsonEncode({'ok': false, 'error': '本机文字识别超时（12秒无回调）'}),
       );
 
   /// 弹出系统的相册读取授权框，返回是否已授权
@@ -291,6 +328,22 @@ class PhoneControl {
     }
   }
 
+  /// Revoke this package's own service only. Re-enabling stays in Android settings.
+  static Future<bool> disableOwnAccessibility() async {
+    try {
+      if (await _ch.invokeMethod<bool>('disableOwnAccessibility') != true)
+        return false;
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        final raw = await _ch.invokeMethod<Map>('status');
+        if (raw?['enabled'] == false && raw?['running'] == false) return true;
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
+  }
+
   static Future<PhoneControlStatus> status() async {
     try {
       final res = await _ch.invokeMethod<Map>('status');
@@ -309,7 +362,8 @@ class PhoneControl {
     if (!_accessibilityListeners.contains(cb)) _accessibilityListeners.add(cb);
   }
 
-  static void removeAccessibilityListener(void Function(PhoneControlStatus) cb) {
+  static void removeAccessibilityListener(
+      void Function(PhoneControlStatus) cb) {
     _accessibilityListeners.remove(cb);
   }
 
@@ -327,12 +381,23 @@ class PhoneControl {
   static DateTime? lastAgentTouchAt;
 
   static const Set<String> _touchMethods = <String>{
-    'tap', 'tapAt', 'press', 'tapText', 'swipe', 'scroll',
-    'inputText', 'type', 'key', 'keyEvent', 'openApp', 'open',
+    'tap',
+    'tapAt',
+    'press',
+    'tapText',
+    'swipe',
+    'scroll',
+    'inputText',
+    'type',
+    'key',
+    'keyEvent',
+    'openApp',
+    'open',
   };
 
   /// 调用具体能力，统一返回 JSON 字符串（ok / error）
-  static Future<String> call(String method, [Map<String, dynamic>? args]) async {
+  static Future<String> call(String method,
+      [Map<String, dynamic>? args]) async {
     if (_touchMethods.contains(method)) {
       lastAgentTouchAt = DateTime.now();
     }
@@ -374,7 +439,8 @@ class PhoneControl {
 
   // ---------- 普通工具安全目标探测 ----------
 
-  static Future<Map<String, dynamic>?> targetInfo({double? x, double? y}) async {
+  static Future<Map<String, dynamic>?> targetInfo(
+      {double? x, double? y}) async {
     try {
       final raw = await call('targetInfo', {'x': x, 'y': y});
       final m = jsonDecode(raw);
@@ -409,12 +475,25 @@ class PhoneControl {
     required String token,
     required String text,
     bool overlay = true,
+    bool miniWindow = false,
   }) async {
     try {
       final r = await _ch.invokeMethod<bool>('startTaskService', {
         'token': token,
         'text': text,
         'overlay': overlay,
+        'miniWindow': miniWindow,
+      });
+      return r ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> setTaskMiniWindowEnabled(bool enabled) async {
+    try {
+      final r = await _ch.invokeMethod<bool>('setTaskMiniWindowEnabled', {
+        'enabled': enabled,
       });
       return r ?? false;
     } catch (_) {
@@ -444,7 +523,8 @@ class PhoneControl {
     } catch (_) {}
   }
 
-  static Future<bool> showTaskOverlay(String text, {bool paused = false, String token = ''}) async {
+  static Future<bool> showTaskOverlay(String text,
+      {bool paused = false, String token = ''}) async {
     try {
       final r = await _ch.invokeMethod<bool>('showTaskOverlay', {
         'token': token,
@@ -508,7 +588,8 @@ class PhoneControl {
   /// 查询小米 HyperOS 原生超级岛 / 焦点通知状态
   static Future<Map<String, dynamic>> hyperIslandStatus() async {
     try {
-      final m = await _ch.invokeMethod<Map<dynamic, dynamic>>('hyperIslandStatus');
+      final m =
+          await _ch.invokeMethod<Map<dynamic, dynamic>>('hyperIslandStatus');
       return m == null ? <String, dynamic>{} : Map<String, dynamic>.from(m);
     } catch (_) {
       return <String, dynamic>{};
@@ -523,9 +604,11 @@ class PhoneControl {
   }
 
   /// 强制发送一次原生超级岛测试通知，返回系统协议与焦点权限状态
-  static Future<Map<String, dynamic>> previewHyperIsland({String mode = 'auto'}) async {
+  static Future<Map<String, dynamic>> previewHyperIsland(
+      {String mode = 'auto'}) async {
     try {
-      final m = await _ch.invokeMethod<Map<dynamic, dynamic>>('previewHyperIsland', {'mode': mode});
+      final m = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+          'previewHyperIsland', {'mode': mode});
       return m == null ? <String, dynamic>{} : Map<String, dynamic>.from(m);
     } catch (_) {
       return <String, dynamic>{};
@@ -571,7 +654,8 @@ class PhoneControl {
 
   static Future<void> cancelApprovalNotify(String approvalId) async {
     try {
-      await _ch.invokeMethod('cancelApprovalNotify', {'approvalId': approvalId});
+      await _ch
+          .invokeMethod('cancelApprovalNotify', {'approvalId': approvalId});
     } catch (_) {
       // 忽略
     }
@@ -589,7 +673,11 @@ class PhoneControl {
         final m = Map<String, dynamic>.from(call.arguments as Map);
         for (final cb in List<void Function(Map<String, dynamic>)>.from(
             _controlListeners)) {
-          cb(m);
+          try {
+            cb(m);
+          } catch (_) {
+            // A stale or faulty page listener must not block sibling listeners.
+          }
         }
       } else if (call.method == 'onAccessibilityState' &&
           call.arguments is Map) {
@@ -619,7 +707,8 @@ class PhoneControl {
   }
 
   /// 兼容旧调用：整体替换所有监听；页面级生命周期请用 addControlListener/removeControlListener。
-  static void setControlEventHandler(void Function(Map<String, dynamic>)? handler) {
+  static void setControlEventHandler(
+      void Function(Map<String, dynamic>)? handler) {
     _controlListeners.clear();
     if (handler != null) addControlListener(handler);
   }

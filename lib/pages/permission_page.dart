@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../permission_policy.dart';
@@ -44,7 +44,8 @@ class _SheetShell extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 child: Text(
                   title,
-                  style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                      fontSize: 19, fontWeight: FontWeight.w700),
                 ),
               ),
               const SizedBox(height: 12),
@@ -123,12 +124,14 @@ Widget _optionRow({
           if (statusText != null) ...[
             const SizedBox(width: 8),
             Text(statusText,
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+                style:
+                    TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
           ],
           if (showDefaultTag) ...[
             const SizedBox(width: 8),
             Text('默认',
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+                style:
+                    TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
           ],
           if (selected) ...[
             const SizedBox(width: 6),
@@ -261,7 +264,8 @@ Future<bool> showAgentSheet(
                   padding: const EdgeInsets.all(16),
                   child: Text(
                     '还没有配置 Agent（模型渠道）。点下面「管理 Agent」添加 DeepSeek 等渠道，或接入 WorkBuddy 界面驱动。',
-                    style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+                    style: TextStyle(
+                        fontSize: 12.5, color: scheme.onSurfaceVariant),
                   ),
                 ),
               for (final c in store.channels)
@@ -354,7 +358,9 @@ Future<void> _showPhoneConfirmSheet(BuildContext context, AppStore store) {
                 padding: const EdgeInsets.fromLTRB(14, 13, 12, 13),
                 child: Row(
                   children: [
-                    Icon(icons[v], size: 22, color: Theme.of(ctx).colorScheme.onSurfaceVariant),
+                    Icon(icons[v],
+                        size: 22,
+                        color: Theme.of(ctx).colorScheme.onSurfaceVariant),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -368,7 +374,9 @@ Future<void> _showPhoneConfirmSheet(BuildContext context, AppStore store) {
                               style: TextStyle(
                                   fontSize: 12,
                                   height: 1.4,
-                                  color: Theme.of(ctx).colorScheme.onSurfaceVariant)),
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
                         ],
                       ),
                     ),
@@ -416,6 +424,36 @@ class _PermissionPageState extends State<PermissionPage> {
     // 系统「所有文件访问权限」被用户手动关掉时，同步把开关置为关
     if (!st.allFiles && store.fileAccessEnabled) {
       store.setFileAccessEnabled(false);
+    }
+  }
+
+  Future<void> _disableOwnAccessibility() async {
+    if (_busy) return;
+    final accepted = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+              title: const Text('关闭当前应用的无障碍服务？'),
+              content: const Text(
+                  '正在执行的手机操作将中断，使用无障碍读屏的专注模式会暂停。需要再次使用时，请在系统设置中手动开启。'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('取消')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('关闭服务')),
+              ],
+            ));
+    if (!mounted || accepted != true) return;
+    setState(() => _busy = true);
+    try {
+      final ok = await PhoneControl.disableOwnAccessibility();
+      await _refresh();
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(ok ? '当前应用的无障碍服务已关闭' : '暂未确认关闭，请在系统无障碍设置中检查')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -480,7 +518,8 @@ class _PermissionPageState extends State<PermissionPage> {
                   onPressed: () => Navigator.of(context).maybePop(),
                   icon: const Icon(Icons.arrow_back_rounded),
                   style: IconButton.styleFrom(
-                    backgroundColor: scheme.surfaceContainerHighest.withValues(alpha: 0.6),
+                    backgroundColor:
+                        scheme.surfaceContainerHighest.withValues(alpha: 0.6),
                   ),
                 ),
               ],
@@ -560,7 +599,8 @@ class _PermissionPageState extends State<PermissionPage> {
                       endIndent: 16,
                       color: scheme.outlineVariant.withValues(alpha: 0.35)),
                   ListTile(
-                    onTap: () => _showPhoneConfirmSheet(context, store).then((_) {
+                    onTap: () =>
+                        _showPhoneConfirmSheet(context, store).then((_) {
                       if (mounted) setState(() {});
                     }),
                     title: const Text('手机操控确认',
@@ -589,6 +629,14 @@ class _PermissionPageState extends State<PermissionPage> {
                       fontSize: 12.5, color: scheme.onSurfaceVariant)),
             ),
             _sheetCard(context, [
+              if (_st?.accessibilityRunning == true)
+                ListTile(
+                  enabled: !_busy,
+                  onTap: _disableOwnAccessibility,
+                  leading: Icon(Icons.accessibility_new, color: scheme.primary),
+                  title: const Text('关闭当前应用的无障碍服务'),
+                  subtitle: const Text('中止手机操控，不改变其他应用的授权'),
+                ),
               ListTile(
                 onTap: () async {
                   await Navigator.of(context).push(MaterialPageRoute(
@@ -599,7 +647,8 @@ class _PermissionPageState extends State<PermissionPage> {
                 title: const Text('想让 Lumo 帮你做哪些事',
                     style:
                         TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                subtitle: const Text('重新选择能力并逐项开启：读写文件 / 桌宠与悬浮窗 / 手机操控 / 后台持续运行 / 语音输入',
+                subtitle: const Text(
+                    '重新选择能力并逐项开启：读写文件 / 桌宠与悬浮窗 / 手机操控 / 后台持续运行 / 语音输入',
                     style: TextStyle(fontSize: 12)),
                 trailing: Icon(Icons.chevron_right_rounded,
                     color: scheme.onSurfaceVariant),
@@ -749,7 +798,8 @@ class _CapabilityOnboardingPageState extends State<CapabilityOnboardingPage> {
           .showSnackBar(const SnackBar(content: Text('所选能力已全部开启')));
     } else {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('还有 ${missing.length} 项未开启：${missing.join('、')}。可稍后在 设置 → 权限 里重新开启')));
+          content: Text(
+              '还有 ${missing.length} 项未开启：${missing.join('、')}。可稍后在 设置 → 权限 里重新开启')));
     }
     Navigator.of(context).pop(true);
   }
@@ -805,8 +855,8 @@ class _CapabilityOnboardingPageState extends State<CapabilityOnboardingPage> {
                 style: TextStyle(fontSize: 25, fontWeight: FontWeight.w700)),
             const SizedBox(height: 8),
             Text('选好后逐项开启',
-                style: TextStyle(
-                    fontSize: 13.5, color: scheme.onSurfaceVariant)),
+                style:
+                    TextStyle(fontSize: 13.5, color: scheme.onSurfaceVariant)),
             const SizedBox(height: 20),
             _sheetCard(context, [
               for (var i = 0; i < _capItems.length; i++)

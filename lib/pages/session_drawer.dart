@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../store.dart';
@@ -10,6 +10,8 @@ class SessionDrawer extends StatelessWidget {
   final VoidCallback? onOpenMemory;
   final VoidCallback? onOpenSkills;
   final VoidCallback? onOpenWorkBuddy;
+  final VoidCallback? onOpenWorkshop;
+  final VoidCallback? onOpenHorizon;
 
   const SessionDrawer({
     super.key,
@@ -19,6 +21,8 @@ class SessionDrawer extends StatelessWidget {
     this.onOpenMemory,
     this.onOpenSkills,
     this.onOpenWorkBuddy,
+    this.onOpenWorkshop,
+    this.onOpenHorizon,
   });
 
   String _time(DateTime t) {
@@ -68,7 +72,8 @@ class SessionDrawer extends StatelessWidget {
                                   fontSize: 16, fontWeight: FontWeight.w700)),
                           Text('Lumo · AI Agent',
                               style: TextStyle(
-                                  fontSize: 11, color: scheme.onSurfaceVariant)),
+                                  fontSize: 11,
+                                  color: scheme.onSurfaceVariant)),
                         ],
                       ),
                     ],
@@ -148,22 +153,19 @@ class SessionDrawer extends StatelessWidget {
                                         color: scheme.onSurfaceVariant)),
                                 trailing: IconButton(
                                   icon: Icon(Icons.more_vert_rounded,
-                                      size: 18,
-                                      color: scheme.onSurfaceVariant),
+                                      size: 18, color: scheme.onSurfaceVariant),
                                   tooltip: '会话操作',
                                   visualDensity: VisualDensity.compact,
                                   padding: EdgeInsets.zero,
                                   constraints: const BoxConstraints(
                                       minWidth: 32, minHeight: 32),
-                                  onPressed: () =>
-                                      _sessionActions(context, s),
+                                  onPressed: () => _sessionActions(context, s),
                                 ),
                                 onTap: () {
                                   store.setCurrentSession(s.id);
                                   Navigator.of(context).pop();
                                 },
-                                onLongPress: () =>
-                                    _sessionActions(context, s),
+                                onLongPress: () => _sessionActions(context, s),
                               ),
                             );
                           },
@@ -191,9 +193,10 @@ class SessionDrawer extends StatelessWidget {
                 ),
                 ListTile(
                   dense: true,
-                  leading: Icon(Icons.bolt_rounded,
-                      size: 19, color: scheme.primary),
-                  title: const Text('技能宏（本地回放）', style: TextStyle(fontSize: 14)),
+                  leading:
+                      Icon(Icons.bolt_rounded, size: 19, color: scheme.primary),
+                  title:
+                      const Text('技能宏（本地回放）', style: TextStyle(fontSize: 14)),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -208,12 +211,35 @@ class SessionDrawer extends StatelessWidget {
                   ),
                   onTap: onOpenSkills,
                 ),
+                if (onOpenWorkshop != null)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(Icons.widgets_outlined,
+                        size: 19, color: scheme.primary),
+                    title: const Text('Pocket 微应用工坊',
+                        style: TextStyle(fontSize: 14)),
+                    trailing: Icon(Icons.chevron_right,
+                        size: 18, color: scheme.onSurfaceVariant),
+                    onTap: onOpenWorkshop,
+                  ),
+                if (onOpenHorizon != null)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(Icons.timeline_rounded,
+                        size: 19, color: scheme.primary),
+                    title: const Text('长期计划 / 时间轴',
+                        style: TextStyle(fontSize: 14)),
+                    trailing: Icon(Icons.chevron_right,
+                        size: 18, color: scheme.onSurfaceVariant),
+                    onTap: onOpenHorizon,
+                  ),
                 if (onOpenWorkBuddy != null)
                   ListTile(
                     dense: true,
                     leading: Icon(Icons.hub_outlined,
                         size: 19, color: scheme.primary),
-                    title: const Text('WorkBuddy 外脑', style: TextStyle(fontSize: 14)),
+                    title: const Text('WorkBuddy 外脑',
+                        style: TextStyle(fontSize: 14)),
                     trailing: Icon(Icons.chevron_right,
                         size: 18, color: scheme.onSurfaceVariant),
                     onTap: onOpenWorkBuddy,
@@ -254,7 +280,8 @@ class SessionDrawer extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 ListTile(
-                  leading: const Icon(Icons.drive_file_rename_outline, size: 20),
+                  leading:
+                      const Icon(Icons.drive_file_rename_outline, size: 20),
                   title: const Text('重命名'),
                   onTap: () {
                     Navigator.of(ctx).pop();
@@ -263,9 +290,7 @@ class SessionDrawer extends StatelessWidget {
                 ),
                 ListTile(
                   leading: Icon(
-                    s.pinned
-                        ? Icons.push_pin_outlined
-                        : Icons.push_pin_rounded,
+                    s.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
                     size: 20,
                   ),
                   title: Text(s.pinned ? '取消置顶' : '置顶'),
@@ -275,10 +300,9 @@ class SessionDrawer extends StatelessWidget {
                   },
                 ),
                 ListTile(
-                  leading: Icon(Icons.delete_outline,
-                      size: 20, color: scheme.error),
-                  title: Text('删除会话',
-                      style: TextStyle(color: scheme.error)),
+                  leading:
+                      Icon(Icons.delete_outline, size: 20, color: scheme.error),
+                  title: Text('删除会话', style: TextStyle(color: scheme.error)),
                   onTap: () async {
                     Navigator.of(ctx).pop();
                     final ok = await showDialog<bool>(

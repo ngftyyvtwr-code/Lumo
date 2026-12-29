@@ -178,6 +178,7 @@ class PocketAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
             connectedAt = 0L
+            FocusCaptureService.accessibilityLost()
             WatchMouse.shutdown()
             publishState(this)
         }
@@ -188,6 +189,7 @@ class PocketAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
             connectedAt = 0L
+            FocusCaptureService.accessibilityLost()
             WatchMouse.shutdown()
             publishState(this)
         }

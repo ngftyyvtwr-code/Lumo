@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class Composer extends StatelessWidget {
   final TextEditingController controller;
@@ -13,6 +13,8 @@ class Composer extends StatelessWidget {
   final VoidCallback onPickImage;
   final void Function(String path) onRemoveImage;
   final VoidCallback onSend;
+  final VoidCallback? onVoiceInput;
+  final bool voiceInputBusy;
   final bool optimizingPrompt;
   final VoidCallback? onOptimizePrompt;
 
@@ -38,6 +40,8 @@ class Composer extends StatelessWidget {
     required this.onPickImage,
     required this.onRemoveImage,
     required this.onSend,
+    this.onVoiceInput,
+    this.voiceInputBusy = false,
     this.optimizingPrompt = false,
     this.onOptimizePrompt,
     required this.onStop,
@@ -213,9 +217,7 @@ class Composer extends StatelessWidget {
                     },
                     style: const TextStyle(fontSize: 15.5, height: 1.45),
                     decoration: InputDecoration(
-                      hintText: busy
-                          ? '输入纠偏指令，点右侧按钮或回车插话…'
-                          : hint,
+                      hintText: busy ? '输入纠偏指令，点右侧按钮或回车插话…' : hint,
                       hintStyle: TextStyle(
                         color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
                         fontSize: 14.5,
@@ -226,6 +228,19 @@ class Composer extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (onVoiceInput != null)
+                  IconButton(
+                    tooltip: voiceInputBusy ? '正在打开语音识别' : '语音输入',
+                    onPressed: voiceInputBusy ? null : onVoiceInput,
+                    icon: voiceInputBusy
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(Icons.mic_none_rounded,
+                            color: scheme.onSurfaceVariant),
+                  ),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 2, left: 4),
                   // 右下角永远是唯一一枚固定位置的圆钮：
@@ -240,8 +255,7 @@ class Composer extends StatelessWidget {
                         return Tooltip(
                           message: '停止任务',
                           child: InkWell(
-                            onTap: () =>
-                                onStop('输入框右下角停止圆钮（空输入态）'),
+                            onTap: () => onStop('输入框右下角停止圆钮（空输入态）'),
                             customBorder: const CircleBorder(),
                             child: Container(
                               width: 40,
@@ -321,10 +335,8 @@ class Composer extends StatelessWidget {
             shape: BoxShape.circle,
             color: scheme.primary,
           ),
-          child: Icon(
-              busy ? Icons.bolt_rounded : Icons.arrow_upward_rounded,
-              color: scheme.onPrimary,
-              size: 21),
+          child: Icon(busy ? Icons.bolt_rounded : Icons.arrow_upward_rounded,
+              color: scheme.onPrimary, size: 21),
         ),
       ),
     );
@@ -349,8 +361,8 @@ class Composer extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: scheme.primary.withValues(alpha: 0.07),
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                      color: scheme.primary.withValues(alpha: 0.14)),
+                  border:
+                      Border.all(color: scheme.primary.withValues(alpha: 0.14)),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,

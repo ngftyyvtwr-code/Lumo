@@ -69,6 +69,7 @@ class TaskControlService : Service() {
 
     private fun stopEverything() {
         releaseWakeLock()
+        TaskMiniWindow.hide(applicationContext)
         val keepIsland = TaskRuntime.keepOverlayOnStop
         TaskRuntime.keepOverlayOnStop = false
         if (!keepIsland) {
@@ -87,6 +88,7 @@ class TaskControlService : Service() {
         TaskRuntime.isPaused = false
         TaskRuntime.pendingApprovalId = ""
         TaskRuntime.pendingApprovalText = ""
+        TaskRuntime.taskMiniWindowEnabled = false
         instance = null
     }
 
@@ -100,9 +102,15 @@ class TaskControlService : Service() {
                 TaskRuntime.keepOverlayOnStop = false
                 TaskRuntime.isPaused = false
                 TaskRuntime.lastStepText = text
+                TaskRuntime.taskMiniWindowEnabled = intent?.getBooleanExtra("miniWindow", false) ?: false
                 HyperIsland.taskEnabled = overlayEnabled
                 HyperIsland.cancel(this)
                 startForegroundSafe(text, false)
+                if (TaskRuntime.taskMiniWindowEnabled) {
+                    TaskMiniWindow.showOrUpdate(this, text, false)
+                } else {
+                    TaskMiniWindow.hide(this)
+                }
                 acquireWakeLock()
             }
             ACTION_UPDATE -> {

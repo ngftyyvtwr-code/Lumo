@@ -16,6 +16,9 @@ object TaskRuntime {
     var isPaused: Boolean = false
 
     @Volatile
+    var taskMiniWindowEnabled: Boolean = false
+
+    @Volatile
     var lastStepText: String = "任务运行中"
 
     @Volatile
@@ -43,7 +46,10 @@ object TaskRuntime {
             try {
                 methodChannel?.invokeMethod("onControlEvent", map)
             } catch (e: Exception) {
-                android.util.Log.e("TaskRuntime", "emit failed", e)
+                android.util.Log.e(
+                    "TaskRuntime",
+                    "control event delivery failed (${e.javaClass.simpleName})"
+                )
             }
         }
     }

@@ -1,11 +1,12 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../skydive/dsl.dart';
 import '../skydive/executor.dart';
 import '../skydive/safety.dart';
 import '../skydive/snapshot.dart';
+import '../permission_policy.dart';
 import '../store.dart';
 
 /// Skydive DSL v2 控制台（规范阶段一验收要求的「本地测试入口」）：
@@ -34,6 +35,20 @@ class _SkydiveConsolePageState extends State<SkydiveConsolePage> {
     super.initState();
     _exec = DslExecutor(
       autoApproveAll: widget.store.autoApproveAllTools,
+      policyDecide: (verb, isPhone, readOnlyAction, level, safetyAllowed) {
+        final session = widget.store.currentSession;
+        final policy = session == null
+            ? PermissionPolicy(
+                mode: widget.store.permissionMode,
+                phoneConfirm: widget.store.phoneConfirm)
+            : widget.store.policyFor(session);
+        return policy.decide(
+          level: level,
+          safetyAllowed: safetyAllowed,
+          isPhone: isPhone,
+          readOnlyAction: readOnlyAction,
+        );
+      },
       confirm: _confirm,
       ask: _ask,
     );
@@ -185,9 +200,7 @@ class _SkydiveConsolePageState extends State<SkydiveConsolePage> {
                       '屏幕 ${snap.width}x${snap.height} · 节点 ${snap.nodes.length} 个'
                       '${snap.truncated ? '（已截断）' : ''}',
                       style: const TextStyle(
-                          fontSize: 12.5,
-                          fontFamily: 'monospace',
-                          height: 1.5),
+                          fontSize: 12.5, fontFamily: 'monospace', height: 1.5),
                     ),
                     const SizedBox(height: 4),
                     Theme(
@@ -257,7 +270,8 @@ class _SkydiveConsolePageState extends State<SkydiveConsolePage> {
                       ),
                       TextButton(
                         onPressed: () {
-                          _input.text = 'swipe (540,1600) -> (540,600) dur=260 ttl=900';
+                          _input.text =
+                              'swipe (540,1600) -> (540,600) dur=260 ttl=900';
                           _doPreview();
                         },
                         child: const Text('填入示例'),
@@ -331,8 +345,7 @@ class _SkydiveConsolePageState extends State<SkydiveConsolePage> {
             Row(
               children: [
                 Icon(ok ? Icons.check_circle : Icons.error_outline,
-                    size: 18,
-                    color: ok ? Colors.green : scheme.error),
+                    size: 18, color: ok ? Colors.green : scheme.error),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(

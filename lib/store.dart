@@ -1,15 +1,20 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:crypto/crypto.dart';
 
 import 'models.dart';
+import 'model_nexus.dart';
 import 'permission_policy.dart';
 import 'focus_mode_bridge.dart';
 import 'phone_control.dart';
 import 'skills.dart';
 import 'skydive/safety.dart';
+import 'memory_vault.dart';
+import 'dream.dart';
 
 String newId() {
   final r = Random();
@@ -21,30 +26,56 @@ class MemoryItem {
   final String id;
   final String text;
   final int createdAt;
+  final String layer;
 
-  MemoryItem({required this.id, required this.text, required this.createdAt});
+  MemoryItem({
+    required this.id,
+    required this.text,
+    required this.createdAt,
+    this.layer = 'profile',
+  });
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'text': text,
         'createdAt': createdAt,
+        'layer': layer,
       };
 
   factory MemoryItem.fromJson(Map<String, dynamic> j) => MemoryItem(
         id: (j['id'] ?? '') as String,
         text: (j['text'] ?? '') as String,
         createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
+        layer: memoryLayerLabels.containsKey(j['layer'])
+            ? j['layer'] as String
+            : 'profile',
       );
 }
 
 class AppStore extends ChangeNotifier {
   static const _storageKey = 'pocket_agent_state_v1';
+  static const _memoryVaultKey = 'pocket_agent_memory_vault_v1';
+
+  AppStore({MemoryVaultCodec? memoryVaultCodec})
+      : _memoryVaultCodec = memoryVaultCodec ??
+            const MemoryVaultCodec(cipher: AndroidKeyStoreMemoryVaultCipher());
+
+  final MemoryVaultCodec _memoryVaultCodec;
 
   final List<ChatSession> sessions = <ChatSession>[];
+  final List<TaskCheckpoint> taskCheckpoints = <TaskCheckpoint>[];
+  final List<PocketAppDefinition> pocketApps = <PocketAppDefinition>[];
+  final List<TaskPlan> taskPlans = <TaskPlan>[];
+  final dreamJournal = DreamJournal();
   final List<ModelChannel> channels = <ModelChannel>[];
   final Set<String> autoAllowedTools = <String>{};
   String? currentChannelId;
   String? currentSessionId;
+  String modelRoutePolicy = 'manual';
+  bool autoModelFailover = false;
+  bool neuralCacheEnabled = false;
+  final Map<String, int> _modelLatencyMs = <String, int>{};
+  final Map<String, DateTime> _modelUnavailableUntil = <String, DateTime>{};
   String themeMode = 'system'; // system | light | dark
   double fontScale = 1.0;
   bool watchAutoSync = true;
@@ -105,6 +136,9 @@ class AppStore extends ChangeNotifier {
 
   /// P0 新能力开关（默认开启）
   bool floatingOverlayEnabled = true;
+
+  /// 用户主动启用的任务小窗，默认关闭；与系统超级岛分开控制。
+  bool taskMiniWindowEnabled = false;
   bool foregroundServiceEnabled = true;
   bool notificationApprovalEnabled = true;
   bool normalToolSafetyEnabled = true;
@@ -113,6 +147,13 @@ class AppStore extends ChangeNotifier {
 
   bool loaded = false;
 
+  /// True when encrypted memory data could not be authenticated/decrypted.
+  bool memoryVaultLocked = false;
+
+  /// Legacy memories stay preserved and are read-only for new writes until
+  /// Android Keystore encryption succeeds on a later launch.
+  bool _legacyMemoryStorage = false;
+
   SharedPreferences? _prefs;
 
   // ---------- 持久化 ----------
@@ -120,14 +161,49 @@ class AppStore extends ChangeNotifier {
   Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
     final raw = _prefs!.getString(_storageKey);
+    Map<String, dynamic>? loadedState;
+    List<Map<String, dynamic>> legacyMemoryRecords = <Map<String, dynamic>>[];
     if (raw != null && raw.isNotEmpty) {
       try {
         final j = jsonDecode(raw) as Map<String, dynamic>;
-        final s = (j['sessions'] ?? const <dynamic>[]) as List;
+        loadedState = j;
         sessions
           ..clear()
-          ..addAll(s
-              .map((e) => ChatSession.fromJson(Map<String, dynamic>.from(e as Map))));
+          ..addAll(decodeChatSessions(j['sessions']));
+        for (final session in sessions) {
+          _recoverInterruptedTool(session);
+        }
+        final savedCheckpoints = j['taskCheckpoints'];
+        if (savedCheckpoints is List) {
+          taskCheckpoints
+            ..clear()
+            ..addAll(savedCheckpoints.whereType<Map>().map(
+                (e) => TaskCheckpoint.fromJson(Map<String, dynamic>.from(e))));
+        }
+        final savedPocketApps = j['pocketApps'];
+        if (savedPocketApps is List) {
+          pocketApps
+            ..clear()
+            ..addAll(savedPocketApps
+                .whereType<Map>()
+                .map((e) =>
+                    PocketAppDefinition.fromJson(Map<String, dynamic>.from(e)))
+                .where((e) => e.id.isNotEmpty)
+                .take(24)
+                .map(_sanitizePocketApp));
+        }
+        dreamJournal.restore(j['dreamJournal']);
+        final savedPlans = j['taskPlans'];
+        if (savedPlans is List) {
+          taskPlans
+            ..clear()
+            ..addAll(savedPlans
+                .whereType<Map>()
+                .map((e) => TaskPlan.fromJson(Map<String, dynamic>.from(e)))
+                .where((e) => e.id.isNotEmpty)
+                .take(100)
+                .map(_sanitizeTaskPlan));
+        }
         final c = (j['channels'] ?? const <dynamic>[]) as List;
         channels.clear();
         var needKeyMigration = false;
@@ -148,15 +224,26 @@ class AppStore extends ChangeNotifier {
             baseUrl: (m['baseUrl'] ?? '') as String,
             apiKey: apiKey,
             model: (m['model'] ?? '') as String,
+            kind: (m['kind'] ?? 'openai') as String,
+            costTier: ((m['costTier'] as num?)?.toInt() ?? 1).clamp(0, 2),
+            privacyTier: (m['privacyTier'] as String?) ??
+                inferModelPrivacyTier((m['baseUrl'] ?? '') as String),
           ));
         }
         _legacyKeyMigrationPending = needKeyMigration;
         currentChannelId = j['currentChannelId'] as String?;
         currentSessionId = j['currentSessionId'] as String?;
+        modelRoutePolicy =
+            modelRoutePolicyFrom(j['modelRoutePolicy']).storageValue;
+        autoModelFailover = (j['autoModelFailover'] ?? false) == true;
+        neuralCacheEnabled = (j['neuralCacheEnabled'] ?? false) == true;
         themeMode = (j['themeMode'] ?? 'system') as String;
-        fontScale = (j['fontScale'] as num?)?.toDouble() ?? 1.0;
+        fontScale =
+            ((j['fontScale'] as num?)?.toDouble() ?? 1.0).clamp(0.85, 1.3);
         watchAutoSync = (j['watchAutoSync'] as bool?) ?? true;
-        focusCaptureMode = (j['focusCaptureMode'] == 'projection') ? 'projection' : 'accessibility';
+        focusCaptureMode = (j['focusCaptureMode'] == 'projection')
+            ? 'projection'
+            : 'accessibility';
         focusBlockOverlays = (j['focusBlockOverlays'] ?? true) == true;
         thinkingEffort = (j['thinkingEffort'] ?? 'none') as String;
         autoApproveAllTools = (j['autoApproveAll'] ?? false) == true;
@@ -176,18 +263,23 @@ class AppStore extends ChangeNotifier {
             ((j['noVisionModels'] ?? const <dynamic>[]) as List)
                 .map((e) => e.toString()));
         autoAllowedTools.addAll(
-            ((j['autoAllowed'] ?? const <dynamic>[]) as List).map((e) => e.toString()));
-        memories
-          ..clear()
-          ..addAll(((j['memories'] ?? const <dynamic>[]) as List).map((e) =>
-              MemoryItem.fromJson(Map<String, dynamic>.from(e as Map))));
+            ((j['autoAllowed'] ?? const <dynamic>[]) as List)
+                .map((e) => e.toString()));
+        final legacyList = j['memories'];
+        if (legacyList is List) {
+          legacyMemoryRecords = legacyList
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        }
         memoryEnabled = (j['memoryEnabled'] ?? true) == true;
         skillsSeeded = j['skillsSeeded'] == true;
         skills
           ..clear()
-          ..addAll(((j['skills'] ?? const <dynamic>[]) as List).map((e) =>
-              SkillItem.fromJson(Map<String, dynamic>.from(e as Map))));
+          ..addAll(((j['skills'] ?? const <dynamic>[]) as List).map(
+              (e) => SkillItem.fromJson(Map<String, dynamic>.from(e as Map))));
         floatingOverlayEnabled = (j['floatingOverlay'] ?? true) == true;
+        taskMiniWindowEnabled = (j['taskMiniWindow'] ?? false) == true;
         foregroundServiceEnabled = (j['foregroundService'] ?? true) == true;
         notificationApprovalEnabled = (j['notifyApproval'] ?? true) == true;
         normalToolSafetyEnabled = (j['normalToolSafety'] ?? true) == true;
@@ -195,6 +287,39 @@ class AppStore extends ChangeNotifier {
         blockedPackagesText = (j['blockedPackages'] ?? '').toString();
       } catch (_) {
         // 数据损坏时忽略，从空状态启动
+      }
+    }
+    final encryptedMemories = _prefs!.getString(_memoryVaultKey);
+    if (encryptedMemories != null && encryptedMemories.isNotEmpty) {
+      final decoded = await _memoryVaultCodec.decodeRecords(encryptedMemories);
+      if (decoded == null) {
+        memoryVaultLocked = true;
+      } else {
+        memories
+          ..clear()
+          ..addAll(decoded.map((e) => MemoryItem.fromJson(e)));
+        // A previous interrupted migration may leave both copies. Prefer the
+        // authenticated vault and remove the legacy plaintext copy.
+        if (loadedState?.containsKey('memories') == true) {
+          loadedState!.remove('memories');
+          await _prefs!.setString(_storageKey, jsonEncode(loadedState));
+        }
+      }
+    } else if (legacyMemoryRecords.isNotEmpty) {
+      memories
+        ..clear()
+        ..addAll(legacyMemoryRecords.map((e) => MemoryItem.fromJson(e)));
+      _legacyMemoryStorage = true;
+      final migrated = await _memoryVaultCodec.encodeRecords(
+        memories.map((e) => e.toJson()).toList(),
+      );
+      if (migrated != null &&
+          await _prefs!.setString(_memoryVaultKey, migrated)) {
+        _legacyMemoryStorage = false;
+        loadedState?.remove('memories');
+        if (loadedState != null) {
+          await _prefs!.setString(_storageKey, jsonEncode(loadedState));
+        }
       }
     }
     if (!skillsSeeded && skills.isEmpty) {
@@ -221,6 +346,7 @@ class AppStore extends ChangeNotifier {
 
   bool _legacyKeyMigrationPending = false;
   Future<void> _saveChain = Future<void>.value();
+  Future<void> _memoryMutationChain = Future<void>.value();
   final Map<String, String> _encKeyCache = <String, String>{};
 
   void _syncSafetyGlobals() {
@@ -257,25 +383,61 @@ class AppStore extends ChangeNotifier {
     return dec ?? '';
   }
 
+  // Only repair a dangling final tool call. Never replay a side effect.
+  void _recoverInterruptedTool(ChatSession session) {
+    if (session.messages.isEmpty) return;
+    final last = session.messages.last;
+    final call = last.toolCall;
+    if (last.role != 'assistant' ||
+        call == null ||
+        call.id.isEmpty ||
+        last.toolResult != null ||
+        !const {'pending', 'executing', 'allowed'}.contains(last.toolStatus)) {
+      return;
+    }
+    const notice = '任务中断，未收到工具结果。请先核实当前状态，再决定如何继续。不要自动重复此操作。';
+    last.toolStatus = 'interrupted';
+    last.toolResult = notice;
+    session.messages.add(ChatMessage(
+      id: newId(),
+      role: 'tool',
+      toolCallId: call.id,
+      content: notice,
+    ));
+  }
+
   /// 串行链式保存：每次调用立即捕获当前状态快照，排队加密 Key 后依次写盘，
   /// 避免多次并发 save() 出现旧快照后写完覆盖新快照的问题。
-  Future<void> save() {
+  Future<void> save({bool requireWrite = false}) {
     _syncSafetyGlobals();
     final prefs = _prefs;
+    if (prefs == null && requireWrite) {
+      return Future<void>.error(StateError('本地存储未初始化'));
+    }
     if (prefs == null) return Future<void>.value();
     final j = <String, dynamic>{
       'sessions': sessions.map((s) => s.toJson()).toList(),
+      'taskCheckpoints': taskCheckpoints.map((e) => e.toJson()).toList(),
+      'pocketApps': pocketApps.map((e) => e.toJson()).toList(),
+      'taskPlans': taskPlans.map((e) => e.toJson()).toList(),
+      'dreamJournal': dreamJournal.toJson(),
       'channels': channels
           .map((c) => {
                 'id': c.id,
                 'name': c.name,
                 'baseUrl': c.baseUrl,
                 'model': c.model,
+                'kind': c.kind,
+                'costTier': c.costTier,
+                'privacyTier': c.privacyTier,
                 // apiKey 明文不落盘，只写 apiKeyEnc
               })
           .toList(),
       'currentChannelId': currentChannelId,
       'currentSessionId': currentSessionId,
+      'modelRoutePolicy': modelRoutePolicy,
+      'autoModelFailover': autoModelFailover,
+      'neuralCacheEnabled': neuralCacheEnabled,
       'themeMode': themeMode,
       'fontScale': fontScale,
       'watchAutoSync': watchAutoSync,
@@ -293,24 +455,31 @@ class AppStore extends ChangeNotifier {
       'skydiveDslMode': skydiveDslMode,
       'noVisionModels': noVisionModels.toList(),
       'autoAllowed': autoAllowedTools.toList(),
-      'memories': memories.map((e) => e.toJson()).toList(),
       'memoryEnabled': memoryEnabled,
       'skills': skills.map((e) => e.toJson()).toList(),
       'skillsSeeded': skillsSeeded,
       'floatingOverlay': floatingOverlayEnabled,
+      'taskMiniWindow': taskMiniWindowEnabled,
       'foregroundService': foregroundServiceEnabled,
       'notifyApproval': notificationApprovalEnabled,
       'normalToolSafety': normalToolSafetyEnabled,
       'paymentAppGuard': paymentAppGuard,
       'blockedPackages': blockedPackagesText,
     };
+    if (_legacyMemoryStorage) {
+      j['memories'] = memories.map((e) => e.toJson()).toList();
+    }
     final plainKeys = channels.map((c) => c.apiKey).toList();
     _saveChain = _saveChain.catchError((_) {}).then((_) async {
+      // A snapshot may have been queued while a legacy-to-vault migration was
+      // in progress. Never let that stale snapshot reintroduce plaintext.
+      if (!_legacyMemoryStorage) j.remove('memories');
       final chList = j['channels'] as List;
       for (var i = 0; i < chList.length; i++) {
         (chList[i] as Map)['apiKeyEnc'] = await _encryptApiKey(plainKeys[i]);
       }
-      await prefs.setString(_storageKey, jsonEncode(j));
+      final written = await prefs.setString(_storageKey, jsonEncode(j));
+      if (!written && requireWrite) throw StateError('无法保存执行状态');
     });
     return _saveChain;
   }
@@ -393,6 +562,477 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  List<TaskCheckpoint> checkpointsForSession(String sessionId) =>
+      taskCheckpoints.where((e) => e.sessionId == sessionId).toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+  TaskCheckpoint? createCheckpoint(ChatSession session, {String? label}) {
+    if (session.messages.any((e) => e.streaming)) return null;
+    final version = taskCheckpoints
+            .where((e) => e.sessionId == session.id)
+            .fold<int>(0, (value, e) => value > e.version ? value : e.version) +
+        1;
+    final safeLabel = label?.trim();
+    final messages = session.messages;
+    final checkpoint = TaskCheckpoint(
+      id: newId(),
+      sessionId: session.id,
+      sessionTitle: session.title,
+      label: safeLabel == null || safeLabel.isEmpty
+          ? '检查点 v$version'
+          : safeLabel.length > 80
+              ? safeLabel.substring(0, 80)
+              : safeLabel,
+      version: version,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      messageCount: messages.length,
+      lastMessageId: messages.isEmpty ? '' : messages.last.id,
+      snapshotDigest: _checkpointDigest(messages),
+      permissionMode: session.permissionMode,
+      preset: session.preset,
+      channelId: currentChannelId ?? '',
+    );
+    taskCheckpoints.insert(0, checkpoint);
+    if (taskCheckpoints.length > 120) {
+      taskCheckpoints.removeRange(120, taskCheckpoints.length);
+    }
+    save();
+    notifyListeners();
+    return checkpoint;
+  }
+
+  bool checkpointAvailable(TaskCheckpoint checkpoint) {
+    final source = sessionById(checkpoint.sessionId);
+    if (source == null ||
+        checkpoint.messageCount < 0 ||
+        checkpoint.messageCount > source.messages.length) {
+      return false;
+    }
+    if (checkpoint.messageCount > 0 &&
+        source.messages[checkpoint.messageCount - 1].id !=
+            checkpoint.lastMessageId) {
+      return false;
+    }
+    return _checkpointDigest(
+          source.messages.take(checkpoint.messageCount).toList(),
+        ) ==
+        checkpoint.snapshotDigest;
+  }
+
+  ChatSession? restoreCheckpoint(TaskCheckpoint checkpoint) {
+    if (!checkpointAvailable(checkpoint)) return null;
+    final source = sessionById(checkpoint.sessionId);
+    if (source == null) return null;
+    final messages = source.messages
+        .take(checkpoint.messageCount)
+        .map((e) => ChatMessage.fromJson(e.toJson()))
+        .toList();
+    final restored = ChatSession(
+      id: newId(),
+      title: '${checkpoint.sessionTitle} · v${checkpoint.version} 恢复版',
+      messages: messages,
+      permissionMode: checkpoint.permissionMode,
+      preset: checkpoint.preset,
+    );
+    // Restore as a new branch: keep the source session intact so the action is
+    // reversible, and never re-run phone, network, or other external actions.
+    sessions.insert(0, restored);
+    currentSessionId = restored.id;
+    if (channels.any((e) => e.id == checkpoint.channelId)) {
+      currentChannelId = checkpoint.channelId;
+    }
+    save();
+    notifyListeners();
+    return restored;
+  }
+
+  void removeCheckpoint(String id) {
+    taskCheckpoints.removeWhere((e) => e.id == id);
+    save();
+    notifyListeners();
+  }
+
+  String _checkpointDigest(List<ChatMessage> messages) => sha256
+      .convert(
+          utf8.encode(jsonEncode(messages.map((e) => e.toJson()).toList())))
+      .toString();
+
+  PocketAppDefinition? pocketAppById(String id) {
+    for (final app in pocketApps) {
+      if (app.id == id) return app;
+    }
+    return null;
+  }
+
+  PocketAppDefinition? createPocketApp(String name, {String description = ''}) {
+    if (pocketApps.length >= 24) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final counterId = newId();
+    final app = PocketAppDefinition(
+      id: newId(),
+      name: name.trim().isEmpty
+          ? '未命名微应用'
+          : name
+              .trim()
+              .substring(0, name.trim().length > 60 ? 60 : name.trim().length),
+      description: description.trim().substring(
+          0, description.trim().length > 240 ? 240 : description.trim().length),
+      createdAt: now,
+      updatedAt: now,
+      components: [
+        PocketAppComponent(
+          id: newId(),
+          type: 'text',
+          label: '说明',
+          text: '这是一个隔离的本地微应用。',
+        ),
+        PocketAppComponent(
+          id: counterId,
+          type: 'counter',
+          label: '本地计数',
+        ),
+      ],
+      state: {counterId: 0},
+    );
+    pocketApps.insert(0, app);
+    save();
+    notifyListeners();
+    return app;
+  }
+
+  bool renamePocketApp(String id, String name, String description) {
+    final app = pocketAppById(id);
+    final title = name.trim();
+    if (app == null || title.isEmpty) return false;
+    app.name = title.substring(0, title.length > 60 ? 60 : title.length);
+    final detail = description.trim();
+    app.description =
+        detail.substring(0, detail.length > 240 ? 240 : detail.length);
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool addPocketComponent(String appId, String type) {
+    final app = pocketAppById(appId);
+    if (app == null ||
+        app.components.length >= 40 ||
+        !PocketAppComponent.allowedTypes.contains(type)) {
+      return false;
+    }
+    final id = newId();
+    final labels = {
+      'text': '说明文字',
+      'input': '输入内容',
+      'counter': '本地计数',
+      'button': '点击计数',
+      'divider': '',
+    };
+    final component = PocketAppComponent(
+      id: id,
+      type: type,
+      label: labels[type] ?? '',
+      text: type == 'text' ? '编辑这段说明文字。' : '',
+    );
+    app.components.add(component);
+    if (type == 'counter' || type == 'button') app.state[id] = 0;
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool updatePocketComponent(
+    String appId,
+    String componentId, {
+    required String label,
+    required String text,
+  }) {
+    final app = pocketAppById(appId);
+    if (app == null) return false;
+    final index = app.components.indexWhere((e) => e.id == componentId);
+    if (index < 0) return false;
+    final old = app.components[index];
+    app.components[index] = PocketAppComponent(
+      id: old.id,
+      type: old.type,
+      label: label
+          .trim()
+          .substring(0, label.trim().length > 60 ? 60 : label.trim().length),
+      text: text
+          .trim()
+          .substring(0, text.trim().length > 1000 ? 1000 : text.trim().length),
+    );
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool removePocketComponent(String appId, String componentId) {
+    final app = pocketAppById(appId);
+    if (app == null) return false;
+    final before = app.components.length;
+    app.components.removeWhere((e) => e.id == componentId);
+    if (before == app.components.length) return false;
+    app.state.remove(componentId);
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool movePocketComponent(String appId, String componentId, int delta) {
+    final app = pocketAppById(appId);
+    if (app == null) return false;
+    final index = app.components.indexWhere((e) => e.id == componentId);
+    final target = index + delta;
+    if (index < 0 || target < 0 || target >= app.components.length)
+      return false;
+    final item = app.components.removeAt(index);
+    app.components.insert(target, item);
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool setPocketAppData(String appId, String componentId, Object? value) {
+    final app = pocketAppById(appId);
+    if (app == null) return false;
+    PocketAppComponent? component;
+    for (final entry in app.components) {
+      if (entry.id == componentId) {
+        component = entry;
+        break;
+      }
+    }
+    if (component == null ||
+        (component.type != 'input' &&
+            component.type != 'counter' &&
+            component.type != 'button')) {
+      return false;
+    }
+    if (component.type == 'input') {
+      app.state[componentId] = (value ?? '').toString().substring(
+          0,
+          (value ?? '').toString().length > 1000
+              ? 1000
+              : (value ?? '').toString().length);
+    } else {
+      final integer = value is num ? value.toInt() : 0;
+      app.state[componentId] = integer.clamp(0, 1000000);
+    }
+    app.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool removePocketApp(String id) {
+    final before = pocketApps.length;
+    pocketApps.removeWhere((e) => e.id == id);
+    if (before == pocketApps.length) return false;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  PocketAppDefinition _sanitizePocketApp(PocketAppDefinition app) {
+    app.name = app.name.trim().isEmpty ? '未命名微应用' : app.name.trim();
+    if (app.name.length > 60) app.name = app.name.substring(0, 60);
+    if (app.description.length > 240) {
+      app.description = app.description.substring(0, 240);
+    }
+    final allowedIds = <String>{};
+    app.components = app.components
+        .where((e) => e.allowed && e.id.isNotEmpty && allowedIds.add(e.id))
+        .take(40)
+        .map((e) => PocketAppComponent(
+              id: e.id,
+              type: e.type,
+              label: e.label.length > 60 ? e.label.substring(0, 60) : e.label,
+              text: e.text.length > 1000 ? e.text.substring(0, 1000) : e.text,
+            ))
+        .toList();
+    final validState = <String, dynamic>{};
+    for (final component in app.components) {
+      final value = app.state[component.id];
+      if (component.type == 'input') {
+        final text = value is String ? value : '';
+        validState[component.id] =
+            text.length > 1000 ? text.substring(0, 1000) : text;
+      } else if (component.type == 'counter' || component.type == 'button') {
+        final integer = value is num ? value.toInt() : 0;
+        validState[component.id] = integer.clamp(0, 1000000);
+      }
+    }
+    app.state = validState;
+    return app;
+  }
+
+  TaskPlan? taskPlanById(String id) {
+    for (final plan in taskPlans) {
+      if (plan.id == id) return plan;
+    }
+    return null;
+  }
+
+  /// One durable snapshot for the complete, reviewed import. No partial per-plan saves.
+  Future<void> commitCapsule(List<TaskPlan> plans,
+      {String? theme, double? scale}) async {
+    if (plans.length + taskPlans.length > 100 ||
+        theme != null && !const {'system', 'light', 'dark'}.contains(theme) ||
+        scale != null && (!scale.isFinite || scale < 0.85 || scale > 1.30)) {
+      throw StateError('本机无法完整恢复此次迁移');
+    }
+    if (plans.isEmpty && theme == null && scale == null) return;
+    final oldMode = themeMode;
+    final oldScale = fontScale;
+    taskPlans.insertAll(0, plans);
+    if (theme != null) themeMode = theme;
+    if (scale != null) fontScale = scale;
+    try {
+      await save(requireWrite: true);
+    } catch (_) {
+      taskPlans.removeWhere(plans.contains);
+      if (themeMode == theme) themeMode = oldMode;
+      if (fontScale == scale) fontScale = oldScale;
+      try {
+        await save(requireWrite: true);
+      } catch (_) {}
+      notifyListeners();
+      throw StateError('未能保存迁移内容，已撤回本次变更');
+    }
+    notifyListeners();
+  }
+
+  TaskPlan? createTaskPlan({
+    required String title,
+    String details = '',
+    String nextStep = '',
+    String sourceType = 'manual',
+    String sourceLabel = '手动创建',
+    String sourceSessionId = '',
+    String sourceMessageId = '',
+  }) {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty || taskPlans.length >= 100) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = newId();
+    final plan = TaskPlan(
+      id: id,
+      title: cleanTitle.substring(
+          0, cleanTitle.length > 100 ? 100 : cleanTitle.length),
+      details: _limitText(details.trim(), 1000),
+      nextStep: _limitText(nextStep.trim(), 300),
+      createdAt: now,
+      updatedAt: now,
+      sourceType: sourceType == 'conversation' ? 'conversation' : 'manual',
+      sourceLabel: _limitText(
+          sourceLabel.trim().isEmpty ? '手动创建' : sourceLabel.trim(), 160),
+      sourceSessionId: sourceSessionId,
+      sourceMessageId: sourceMessageId,
+      events: [
+        TaskPlanEvent(
+          id: newId(),
+          createdAt: now,
+          type: 'created',
+          detail: '计划已创建',
+        ),
+      ],
+    );
+    taskPlans.insert(0, plan);
+    save();
+    notifyListeners();
+    return plan;
+  }
+
+  bool updateTaskPlanStatus(String id, String status) {
+    const allowed = {'planned', 'active', 'paused', 'done'};
+    final plan = taskPlanById(id);
+    if (plan == null || !allowed.contains(status)) return false;
+    if (plan.status == status) return true;
+    final previous = plan.status;
+    plan.status = status;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    plan.updatedAt = now;
+    plan.events.insert(
+      0,
+      TaskPlanEvent(
+        id: newId(),
+        createdAt: now,
+        type: 'status',
+        detail:
+            '${_taskPlanStatusLabel(previous)} → ${_taskPlanStatusLabel(status)}',
+      ),
+    );
+    if (plan.events.length > 100)
+      plan.events.removeRange(100, plan.events.length);
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool updateTaskPlanNextStep(String id, String nextStep) {
+    final plan = taskPlanById(id);
+    if (plan == null) return false;
+    final value = _limitText(nextStep.trim(), 300);
+    if (plan.nextStep == value) return true;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    plan.nextStep = value;
+    plan.updatedAt = now;
+    plan.events.insert(
+      0,
+      TaskPlanEvent(
+        id: newId(),
+        createdAt: now,
+        type: 'next_step',
+        detail: value.isEmpty ? '下一步已清空' : '下一步：$value',
+      ),
+    );
+    if (plan.events.length > 100)
+      plan.events.removeRange(100, plan.events.length);
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  bool removeTaskPlan(String id) {
+    final before = taskPlans.length;
+    taskPlans.removeWhere((e) => e.id == id);
+    if (before == taskPlans.length) return false;
+    save();
+    notifyListeners();
+    return true;
+  }
+
+  TaskPlan _sanitizeTaskPlan(TaskPlan plan) {
+    const allowed = {'planned', 'active', 'paused', 'done'};
+    if (!allowed.contains(plan.status)) plan.status = 'planned';
+    plan.title = _limitText(
+        plan.title.trim().isEmpty ? '未命名计划' : plan.title.trim(), 100);
+    plan.details = _limitText(plan.details, 1000);
+    plan.nextStep = _limitText(plan.nextStep, 300);
+    plan.sourceType =
+        plan.sourceType == 'conversation' ? 'conversation' : 'manual';
+    plan.sourceLabel = _limitText(plan.sourceLabel, 160);
+    plan.events = plan.events.take(100).toList();
+    return plan;
+  }
+
+  String _taskPlanStatusLabel(String status) => switch (status) {
+        'planned' => '计划中',
+        'active' => '进行中',
+        'paused' => '已暂停',
+        'done' => '已完成',
+        _ => status,
+      };
+
+  String _limitText(String value, int maxLength) =>
+      value.length > maxLength ? value.substring(0, maxLength) : value;
+
   // ---------- 渠道 ----------
 
   ModelChannel? get currentChannel {
@@ -425,6 +1065,65 @@ class AppStore extends ChangeNotifier {
 
   void selectChannel(String id) {
     currentChannelId = id;
+    save();
+    notifyListeners();
+  }
+
+  List<ModelChannel> modelRouteCandidates(
+    ModelChannel primary, {
+    bool allowAlternates = true,
+  }) {
+    if (!allowAlternates || !autoModelFailover || primary.isWorkBuddyUi) {
+      return <ModelChannel>[primary];
+    }
+    final policy = modelRoutePolicyFrom(modelRoutePolicy);
+    final now = DateTime.now();
+    final unavailable = _modelUnavailableUntil.entries
+        .where((entry) => entry.value.isAfter(now))
+        .map((entry) => entry.key)
+        .toSet();
+    final fallbacks = ModelNexusRouter.rankFallbacks(
+      channels: channels,
+      primary: primary,
+      policy: policy,
+      latencyMs: _modelLatencyMs,
+      unavailableIds: unavailable,
+    );
+    if (unavailable.contains(primary.id) && fallbacks.isNotEmpty) {
+      return <ModelChannel>[...fallbacks, primary];
+    }
+    return <ModelChannel>[primary, ...fallbacks];
+  }
+
+  int? lastModelLatencyMs(String channelId) => _modelLatencyMs[channelId];
+
+  void recordModelSuccess(String channelId, int elapsedMs) {
+    _modelLatencyMs[channelId] = elapsedMs.clamp(1, 10 * 60 * 1000);
+    _modelUnavailableUntil.remove(channelId);
+  }
+
+  void recordModelFailure(String channelId) {
+    _modelUnavailableUntil[channelId] =
+        DateTime.now().add(const Duration(seconds: 60));
+  }
+
+  void setModelRoutePolicy(String policy) {
+    modelRoutePolicy = modelRoutePolicyFrom(policy).storageValue;
+    save();
+    notifyListeners();
+  }
+
+  void setAutoModelFailover(bool enabled) {
+    if (autoModelFailover == enabled) return;
+    autoModelFailover = enabled;
+    save();
+    notifyListeners();
+  }
+
+  void setNeuralCacheEnabled(bool enabled) {
+    if (neuralCacheEnabled == enabled) return;
+    neuralCacheEnabled = enabled;
+    if (!enabled) modelResponseCache.clear();
     save();
     notifyListeners();
   }
@@ -517,8 +1216,9 @@ class AppStore extends ChangeNotifier {
   }
 
   /// 某个会话实际生效的权限档：会话单独设置过就用会话的，否则跟随「新对话默认」
-  String effectivePermissionMode(ChatSession s) =>
-      s.permissionMode.isEmpty ? permissionMode : normalizePermMode(s.permissionMode);
+  String effectivePermissionMode(ChatSession s) => s.permissionMode.isEmpty
+      ? permissionMode
+      : normalizePermMode(s.permissionMode);
 
   /// 某个会话生效的审批策略
   PermissionPolicy policyFor(ChatSession s) => PermissionPolicy(
@@ -573,6 +1273,13 @@ class AppStore extends ChangeNotifier {
   void setFloatingOverlayEnabled(bool v) {
     floatingOverlayEnabled = v;
     if (!v) PhoneControl.hideTaskOverlay();
+    save();
+    notifyListeners();
+  }
+
+  void setTaskMiniWindowEnabled(bool v) {
+    if (taskMiniWindowEnabled == v) return;
+    taskMiniWindowEnabled = v;
     save();
     notifyListeners();
   }
@@ -648,48 +1355,234 @@ class AppStore extends ChangeNotifier {
   static const int maxMemories = 120;
 
   /// 新增一条长期记忆；相同内容不重复存（挪到最前）。返回是否成功。
-  bool addMemory(String text) {
-    var t = text.trim();
-    if (t.isEmpty) return false;
-    if (t.length > 300) t = t.substring(0, 300);
-    memories.removeWhere((m) => m.text == t);
-    memories.insert(
-      0,
-      MemoryItem(id: newId(), text: t, createdAt: DateTime.now().millisecondsSinceEpoch),
-    );
-    if (memories.length > maxMemories) {
-      memories.removeRange(maxMemories, memories.length);
-    }
-    save();
-    notifyListeners();
-    return true;
-  }
+  bool get memoryUsesLegacyPlaintext => _legacyMemoryStorage;
 
-  void removeMemory(String id) {
-    memories.removeWhere((m) => m.id == id);
-    save();
-    notifyListeners();
-  }
+  bool get memoryVaultEncrypted => !memoryVaultLocked && !_legacyMemoryStorage;
+
+  Future<bool> addMemory(String text, {String layer = 'profile'}) =>
+      _serializeMemoryMutation(() async {
+        var t = text.trim();
+        if (t.isEmpty ||
+            memoryVaultLocked ||
+            !memoryLayerLabels.containsKey(layer)) {
+          return false;
+        }
+        if (t.length > 300) t = t.substring(0, 300);
+        final normalized = t.replaceAll(RegExp(r'\s+'), ' ');
+        final candidate = memories
+            .where((m) =>
+                m.layer != layer ||
+                m.text.trim().toLowerCase() != normalized.toLowerCase())
+            .toList();
+        candidate.insert(
+          0,
+          MemoryItem(
+            id: newId(),
+            text: normalized,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+            layer: layer,
+          ),
+        );
+        if (candidate.length > maxMemories) {
+          candidate.removeRange(maxMemories, candidate.length);
+        }
+        return _persistMemoryCandidate(candidate);
+      });
+
+  Future<bool> removeMemory(String id) => _serializeMemoryMutation(() async {
+        if (memoryVaultLocked) return false;
+        final candidate = memories.where((m) => m.id != id).toList();
+        if (candidate.length == memories.length) return false;
+        return _persistMemoryCandidate(candidate, allowLegacyDelete: true);
+      });
 
   /// 按关键词删除包含它的记忆，返回删掉的条数
-  int removeMemoriesByKeyword(String keyword) {
-    final k = keyword.trim();
-    if (k.isEmpty) return 0;
-    final before = memories.length;
-    memories.removeWhere((m) => m.text.contains(k));
-    final removed = before - memories.length;
-    if (removed > 0) {
-      save();
-      notifyListeners();
-    }
-    return removed;
+  Future<int> removeMemoriesByKeyword(String keyword) =>
+      _serializeMemoryMutation(() async {
+        final k = keyword.trim();
+        if (k.isEmpty || memoryVaultLocked) return 0;
+        final candidate = memories.where((m) => !m.text.contains(k)).toList();
+        final removed = memories.length - candidate.length;
+        if (removed == 0) return 0;
+        final saved =
+            await _persistMemoryCandidate(candidate, allowLegacyDelete: true);
+        return saved ? removed : 0;
+      });
+
+  Future<bool> clearMemories() => _serializeMemoryMutation(() async {
+        if (memories.isEmpty && !memoryVaultLocked && !_legacyMemoryStorage) {
+          return true;
+        }
+        final prefs = _prefs;
+        if (prefs == null) return false;
+        var cleared = false;
+        _saveChain = _saveChain.catchError((_) {}).then((_) async {
+          final removed = await prefs.remove(_memoryVaultKey);
+          if (!removed) return;
+          memories.clear();
+          memoryVaultLocked = false;
+          _legacyMemoryStorage = false;
+          cleared = true;
+          await _writeRootSnapshot(prefs, _snapshotForSave());
+          notifyListeners();
+        });
+        await _saveChain;
+        return cleared;
+      });
+
+  Future<bool> moveMemory(String id, String layer) =>
+      _serializeMemoryMutation(() async {
+        if (memoryVaultLocked || !memoryLayerLabels.containsKey(layer)) {
+          return false;
+        }
+        final candidate = memories
+            .map((m) => m.id == id
+                ? MemoryItem(
+                    id: m.id,
+                    text: m.text,
+                    createdAt: m.createdAt,
+                    layer: layer)
+                : m)
+            .toList();
+        return _persistMemoryCandidate(candidate);
+      });
+
+  /// Compresses only whitespace and exact duplicate entries locally.
+  Future<int?> compactMemories() => _serializeMemoryMutation(() async {
+        if (memoryVaultLocked) return null;
+        final compacted = compactMemoryRecords(
+          memories.map((e) => e.toJson()).toList(),
+        ).map(MemoryItem.fromJson).toList();
+        final removed = memories.length - compacted.length;
+        final changed = compacted.length != memories.length ||
+            List.generate(memories.length, (i) => i).any((i) =>
+                memories[i].text != compacted[i].text ||
+                memories[i].layer != compacted[i].layer);
+        if (!changed) return 0;
+        return await _persistMemoryCandidate(compacted) ? removed : null;
+      });
+
+  Future<T> _serializeMemoryMutation<T>(Future<T> Function() mutation) {
+    final completer = Completer<T>();
+    _memoryMutationChain =
+        _memoryMutationChain.catchError((_) {}).then((_) async {
+      try {
+        completer.complete(await mutation());
+      } catch (error, stack) {
+        completer.completeError(error, stack);
+      }
+    });
+    return completer.future;
   }
 
-  void clearMemories() {
-    if (memories.isEmpty) return;
-    memories.clear();
-    save();
-    notifyListeners();
+  String exportMemoriesJson({DateTime? exportedAt}) => memoryExportJson(
+        memories.map((e) => e.toJson()).toList(),
+        exportedAt: exportedAt ?? DateTime.now(),
+      );
+
+  Map<String, dynamic> _snapshotForSave() {
+    final j = <String, dynamic>{
+      'sessions': sessions.map((s) => s.toJson()).toList(),
+      'taskCheckpoints': taskCheckpoints.map((e) => e.toJson()).toList(),
+      'pocketApps': pocketApps.map((e) => e.toJson()).toList(),
+      'taskPlans': taskPlans.map((e) => e.toJson()).toList(),
+      'dreamJournal': dreamJournal.toJson(),
+      'channels': channels
+          .map((c) => {
+                'id': c.id,
+                'name': c.name,
+                'baseUrl': c.baseUrl,
+                'model': c.model,
+                'kind': c.kind,
+                'costTier': c.costTier,
+                'privacyTier': c.privacyTier,
+              })
+          .toList(),
+      'currentChannelId': currentChannelId,
+      'currentSessionId': currentSessionId,
+      'modelRoutePolicy': modelRoutePolicy,
+      'autoModelFailover': autoModelFailover,
+      'neuralCacheEnabled': neuralCacheEnabled,
+      'themeMode': themeMode,
+      'fontScale': fontScale,
+      'watchAutoSync': watchAutoSync,
+      'focusCaptureMode': focusCaptureMode,
+      'focusBlockOverlays': focusBlockOverlays,
+      'thinkingEffort': thinkingEffort,
+      'autoApproveAll': autoApproveAllTools,
+      'permissionMode': permissionMode,
+      'phoneConfirm': phoneConfirm,
+      'fileAccessEnabled': fileAccessEnabled,
+      'onboardingDone': onboardingDone,
+      'askPermissionsOnLaunch': askPermissionsOnLaunch,
+      'notifyOnEvents': notifyOnEvents,
+      'unlimitedToolRounds': unlimitedToolRounds,
+      'skydiveDslMode': skydiveDslMode,
+      'noVisionModels': noVisionModels.toList(),
+      'autoAllowed': autoAllowedTools.toList(),
+      'memoryEnabled': memoryEnabled,
+      'skills': skills.map((e) => e.toJson()).toList(),
+      'skillsSeeded': skillsSeeded,
+      'floatingOverlay': floatingOverlayEnabled,
+      'taskMiniWindow': taskMiniWindowEnabled,
+      'foregroundService': foregroundServiceEnabled,
+      'notifyApproval': notificationApprovalEnabled,
+      'normalToolSafety': normalToolSafetyEnabled,
+      'paymentAppGuard': paymentAppGuard,
+      'blockedPackages': blockedPackagesText,
+    };
+    if (_legacyMemoryStorage) {
+      j['memories'] = memories.map((e) => e.toJson()).toList();
+    }
+    return j;
+  }
+
+  Future<void> _writeRootSnapshot(
+    SharedPreferences prefs,
+    Map<String, dynamic> j,
+  ) async {
+    if (!_legacyMemoryStorage) j.remove('memories');
+    final chList = j['channels'] as List;
+    for (var i = 0; i < chList.length && i < channels.length; i++) {
+      (chList[i] as Map)['apiKeyEnc'] =
+          await _encryptApiKey(channels[i].apiKey);
+    }
+    await prefs.setString(_storageKey, jsonEncode(j));
+  }
+
+  Future<bool> _persistMemoryCandidate(
+    List<MemoryItem> candidate, {
+    bool allowLegacyDelete = false,
+  }) async {
+    final prefs = _prefs;
+    if (prefs == null || memoryVaultLocked) return false;
+    final frozen = List<MemoryItem>.unmodifiable(candidate);
+    var persisted = false;
+    _saveChain = _saveChain.catchError((_) {}).then((_) async {
+      final encoded = await _memoryVaultCodec.encodeRecords(
+        frozen.map((e) => e.toJson()).toList(),
+      );
+      if (encoded != null && await prefs.setString(_memoryVaultKey, encoded)) {
+        memories
+          ..clear()
+          ..addAll(frozen);
+        _legacyMemoryStorage = false;
+        persisted = true;
+      } else if (allowLegacyDelete && _legacyMemoryStorage) {
+        // Deletion remains available if Keystore is temporarily unavailable;
+        // this only removes/updates already-legacy data and never adds content.
+        memories
+          ..clear()
+          ..addAll(frozen);
+        persisted = true;
+      }
+      if (persisted) {
+        await _writeRootSnapshot(prefs, _snapshotForSave());
+        notifyListeners();
+      }
+    });
+    await _saveChain;
+    return persisted;
   }
 
   void setMemoryEnabled(bool v) {
@@ -704,7 +1597,8 @@ class AppStore extends ChangeNotifier {
     if (!memoryEnabled || memories.isEmpty) return '';
     final buf = StringBuffer('\n【长期记忆（跨对话记住的用户偏好、事实与经验，请遵循）】\n');
     for (var i = 0; i < memories.length; i++) {
-      buf.writeln('${i + 1}. ${memories[i].text}');
+      final label = memoryLayerLabels[memories[i].layer] ?? '资料';
+      buf.writeln('${i + 1}. [$label] ${memories[i].text}');
     }
     return buf.toString();
   }
@@ -719,11 +1613,57 @@ class AppStore extends ChangeNotifier {
       if (s.id == q) return s;
     }
     for (final s in skills) {
-      if (s.name.toLowerCase() == lq || s.title == q || s.title.toLowerCase() == lq) {
+      if (s.name.toLowerCase() == lq ||
+          s.title == q ||
+          s.title.toLowerCase() == lq) {
         return s;
       }
     }
     return null;
+  }
+
+  /// Replace exactly the reviewed item. No implicit name-based replacement.
+  Future<void> commitReviewedSkill(SkillItem next,
+      {required String? expected}) async {
+    final index = skills.indexWhere((s) => s.id == next.id);
+    final old = index < 0 ? null : skills[index];
+    if ((old == null ? null : jsonEncode(old.toJson())) != expected ||
+        next.builtin ||
+        old?.builtin == true ||
+        skills.any((s) =>
+            s.id != next.id &&
+            (s.name.toLowerCase() == next.name.trim().toLowerCase() ||
+                s.id == next.name ||
+                s.title.toLowerCase() == next.name.trim().toLowerCase()))) {
+      throw StateError('技能名称冲突或内容已经变更，请重新审核');
+    }
+    final seeded = skillsSeeded;
+    if (index >= 0) {
+      skills[index] = next;
+    } else {
+      skills.insert(0, next);
+    }
+    skillsSeeded = true;
+    try {
+      await save(requireWrite: true);
+    } catch (_) {
+      final current = skills.indexOf(next);
+      if (current >= 0) {
+        if (old == null) {
+          skills.removeAt(current);
+          if (skills.isEmpty) skillsSeeded = seeded;
+        } else {
+          skills[current] = old;
+        }
+        // Repair the preferences cache too, even if the platform rejected the write.
+        try {
+          await save(requireWrite: true);
+        } catch (_) {}
+      }
+      notifyListeners();
+      throw StateError('本机未能保存技能，请检查存储后重试');
+    }
+    notifyListeners();
   }
 
   void upsertSkill(SkillItem s) {
@@ -808,8 +1748,7 @@ class AppStore extends ChangeNotifier {
   String skillsPromptBlock({bool dslMode = false}) {
     final list = skills.where((s) => s.enabled).toList();
     if (list.isEmpty) return '';
-    final buf = StringBuffer(
-        '\n【手机技能（已保存的可本地回放流程，优先复用，省去逐步看图决策）】\n');
+    final buf = StringBuffer('\n【手机技能（已保存的可本地回放流程，优先复用，省去逐步看图决策）】\n');
     for (final s in list) {
       final pDesc = s.params.isEmpty
           ? '无参数'
@@ -817,11 +1756,13 @@ class AppStore extends ChangeNotifier {
       buf.writeln('- ${s.name}（${s.title}）：${s.desc} 参数：$pDesc');
     }
     if (dslMode) {
-      buf.write('调用格式：skill "技能名"（无参数）或 skill "技能名|key=value|key2=value2"（所有文本写英文双引号内，单独成批发）。'
+      buf.write(
+          '调用格式：skill "技能名"（无参数）或 skill "技能名|key=value|key2=value2"（所有文本写英文双引号内，单独成批发）。'
           '技能会在本机连续跑完内部动作并把每步回执和最后截图回给你；执行失败会自动停在出错那一步。'
           '只有当现有技能不能覆盖当前局面时才自己逐步发 tap/ddz 等。\n');
     } else {
-      buf.write('调用工具 skill_run（参数 {"name":"技能名","args":{"key":"value"}}）可本地连续回放技能；'
+      buf.write(
+          '调用工具 skill_run（参数 {"name":"技能名","args":{"key":"value"}}）可本地连续回放技能；'
           'skill_list 查看全部技能；当用户要求「把刚才这套操作存成技能」时调用 skill_save。\n');
     }
     return buf.toString();

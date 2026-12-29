@@ -1,7 +1,7 @@
 /// 权限策略与对话预设（纯逻辑 + 文案，不依赖 Flutter，方便单元测试）。
 ///
 /// 三档「新对话默认 / 这次对话的权限」：
-///   readonly  仅可查看   只看文件，不做修改
+///   readonly  仅可查看   查看信息和屏幕；不做持久化修改或手机操作
 ///   workspace 工作区内修改 可改工作区内的文件，越界先问你（默认）
 ///   full      完全权限   不再确认，直接执行（L3 高危仍然强制确认，这是不可关闭的硬底线）
 ///
@@ -24,7 +24,7 @@ const Map<String, String> permTitles = <String, String>{
 };
 
 const Map<String, String> permDescs = <String, String>{
-  permReadonly: '只看文件，不做修改',
+  permReadonly: '只允许查看信息、读屏和计算；不执行手机操作，也不保存或删除记忆/技能',
   permWorkspace: '可改工作区内的文件，越界先问你',
   permFull: '不再确认，直接执行',
 };
@@ -60,7 +60,8 @@ const Map<String, String> phoneConfirmDescs = <String, String>{
 String normalizePhoneConfirm(String? v) =>
     (v != null && phoneConfirmModes.contains(v)) ? v : phoneConfirmSensitive;
 
-String phoneConfirmTitle(String? v) => phoneConfirmTitles[normalizePhoneConfirm(v)]!;
+String phoneConfirmTitle(String? v) =>
+    phoneConfirmTitles[normalizePhoneConfirm(v)]!;
 
 /// 会修改手机状态 / 影响外部世界的普通模式工具（手机操控确认策略作用于它们）
 const Set<String> phoneControlTools = <String>{
@@ -78,11 +79,8 @@ const Set<String> readOnlyTools = <String>{
   'calc',
   'device_info',
   'phone_screen',
-  'memory_save',
-  'memory_forget',
   'doudizhu_hint',
   'skill_list',
-  'skill_save',
 };
 
 bool isPhoneControlTool(String name) => phoneControlTools.contains(name);

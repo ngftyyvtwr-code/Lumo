@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pocket_agent/api.dart';
+import 'package:pocket_agent/error_display.dart';
 
 void main() {
   test('HTTP 401 映射为可读提示，不透出原始 JSON', () {

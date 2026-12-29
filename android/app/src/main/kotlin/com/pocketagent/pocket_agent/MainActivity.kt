@@ -13,6 +13,9 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.RecognitionListener
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -28,9 +31,11 @@ class MainActivity : FlutterActivity() {
     private val photoPermRequestCode = 47821
     private val notifPermRequestCode = 47822
     private val batchPermRequestCode = 47823
+    private val speechRequestCode = 47824
     private var pendingPhotoPermissionResult: MethodChannel.Result? = null
     private var pendingNotifPermissionResult: MethodChannel.Result? = null
     private var pendingBatchPermResult: MethodChannel.Result? = null
+    private var pendingSpeechResult: MethodChannel.Result? = null
 
     // 挂起式「跳系统设置页申请权限」状态：开启或按返回键回到本 App 后自动结算进入下一项
     private var pendingSettingsResult: MethodChannel.Result? = null
@@ -110,7 +115,72 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var cancelVoice: (() -> Unit)? = null
+
+    private fun listenWithSystemService(intent: Intent) {
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        var dialog: android.app.AlertDialog? = null
+        var timeout: Runnable? = null
+        var finished = false
+        fun finishVoice(status: String, text: String = "", error: String = "") {
+            if (finished) return
+            finished = true
+            cancelVoice = null
+            timeout?.let { permHandler.removeCallbacks(it) }
+            val reply = pendingSpeechResult
+            pendingSpeechResult = null
+            runCatching { recognizer.cancel() }
+            runCatching { recognizer.destroy() }
+            dialog?.dismiss()
+            reply?.success(mapOf("status" to status, "text" to text, "error" to error))
+        }
+        cancelVoice = { finishVoice("cancelled") }
+        try {
+            fun armTimeout(delayMs: Long, message: String) {
+                timeout?.let { permHandler.removeCallbacks(it) }
+                if (finished) return
+                val callback = Runnable { finishVoice("unavailable", error = message) }
+                timeout = callback
+                permHandler.postDelayed(callback, delayMs)
+            }
+            val listener = object : RecognitionListener {
+                override fun onReadyForSpeech(params: android.os.Bundle?) {
+                    armTimeout(30000, "识别超时")
+                    dialog?.setMessage("请说话，识别结果只写入草稿。")
+                }
+                override fun onBeginningOfSpeech() {
+                    armTimeout(30000, "识别超时")
+                }
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() { dialog?.setMessage("正在识别…") }
+                override fun onPartialResults(partialResults: android.os.Bundle?) {}
+                override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+                override fun onError(error: Int) {
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) finishVoice("empty")
+                    else finishVoice("unavailable", error = "系统语音服务错误 $error")
+                }
+                override fun onResults(results: android.os.Bundle?) {
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    finishVoice(if (text.isEmpty()) "empty" else "ok", text)
+                }
+            }
+            dialog = android.app.AlertDialog.Builder(this)
+                .setTitle("语音输入").setMessage("正在启动系统语音服务…")
+                .setNegativeButton("取消") { _, _ -> finishVoice("cancelled") }
+                .setOnCancelListener { finishVoice("cancelled") }.show()
+            armTimeout(8000, "系统语音服务未响应")
+            recognizer.setRecognitionListener(listener)
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            finishVoice("unavailable", error = "无法启动系统语音服务")
+        }
+    }
+
     override fun onPause() {
+        cancelVoice?.invoke()
         if (pendingSettingsResult != null) leftForSettings = true
         super.onPause()
     }
@@ -261,6 +331,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        cancelVoice?.invoke()
         try {
             Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
         } catch (_: Throwable) {
@@ -343,6 +414,16 @@ class MainActivity : FlutterActivity() {
                     when (call.method) {
                         "status" -> {
                             result.success(PocketAccessibilityService.stateSnapshot(this))
+                        }
+                        "disableOwnAccessibility" -> {
+                            // The OS can only revoke this process's own service.
+                            if (svc == null) {
+                                result.success(false)
+                            } else {
+                                FocusCaptureService.accessibilityLost()
+                                svc.disableSelf()
+                                result.success(true)
+                            }
                         }
                         // 系统权限状态（无障碍 + 悬浮窗 + 通知 + 相册 + 电池优化白名单）
                         "permissionStatus" -> {
@@ -457,6 +538,45 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                         }
+                        // Visible system recognizer; the Flutter UI explains that the provider may process audio remotely.
+                        "hasSpeechActivity" -> result.success(
+                            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                .resolveActivity(packageManager) != null ||
+                                SpeechRecognizer.isRecognitionAvailable(this)
+                        )
+                        "recognizeSpeech" -> {
+                            if (!micGranted()) {
+                                result.success(mapOf("status" to "permission_required"))
+                            } else if (pendingSpeechResult != null) {
+                                result.success(mapOf("status" to "busy"))
+                            } else {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(
+                                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                                    )
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toLanguageTag())
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "开始语音输入")
+                                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                                }
+                                try {
+                                    pendingSpeechResult = result
+                                    if (intent.resolveActivity(packageManager) != null) {
+                                        startActivityForResult(intent, speechRequestCode)
+                                    } else {
+                                        listenWithSystemService(intent)
+                                    }
+                                } catch (e: Exception) {
+                                    pendingSpeechResult = null
+                                    result.success(
+                                        mapOf(
+                                            "status" to "unavailable",
+                                            "error" to (e.message ?: "系统识别服务不可用")
+                                        )
+                                    )
+                                }
+                            }
+                        }
                         // 应用详情设置页（处理权限被拒/荣耀「受限设置」右上角⋮允许受限设置）
                         "openAppDetailsSettings" -> {
                             launchSettingsForResult(
@@ -551,6 +671,23 @@ class MainActivity : FlutterActivity() {
                         "overlayPermission" -> {
                             result.success(OverlayController.canDraw(this))
                         }
+                        "setTaskMiniWindowEnabled" -> {
+                            val enabled = call.argument<Boolean>("enabled") ?: false
+                            TaskRuntime.taskMiniWindowEnabled = enabled
+                            if (!enabled) {
+                                TaskMiniWindow.hide(this)
+                                result.success(true)
+                            } else if (TaskControlService.instance != null) {
+                                val shown = TaskMiniWindow.showOrUpdate(
+                                    this,
+                                    TaskRuntime.lastStepText,
+                                    TaskRuntime.isPaused,
+                                )
+                                result.success(shown)
+                            } else {
+                                result.success(true)
+                            }
+                        }
                         "requestOverlayPermission" -> {
                             try {
                                 val intent = Intent(
@@ -622,15 +759,18 @@ class MainActivity : FlutterActivity() {
                             val token = call.argument<String>("token") ?: ""
                             val text = call.argument<String>("text") ?: "任务运行中"
                             val overlay = call.argument<Boolean>("overlay") ?: false
+                            val miniWindow = call.argument<Boolean>("miniWindow") ?: false
                             TaskRuntime.keepOverlayOnStop = false
                             TaskRuntime.currentToken = token
                             TaskRuntime.isPaused = false
+                            TaskRuntime.taskMiniWindowEnabled = miniWindow
                             try {
                                 val intent = Intent(this, TaskControlService::class.java).apply {
                                     action = TaskControlService.ACTION_START
                                     putExtra("token", token)
                                     putExtra("text", text)
                                     putExtra("overlay", overlay)
+                                    putExtra("miniWindow", miniWindow)
                                 }
                                 if (Build.VERSION.SDK_INT >= 26) {
                                     startForegroundService(intent)
@@ -658,6 +798,7 @@ class MainActivity : FlutterActivity() {
                             TaskRuntime.keepOverlayOnStop = keepOverlay
                             HyperIsland.taskEnabled = false
                             getSystemService(android.app.NotificationManager::class.java)?.cancel(TaskNotifier.RUNNING_NOTIF_ID)
+                            TaskMiniWindow.hide(this)
                             try {
                                 stopService(Intent(this, TaskControlService::class.java))
                             } catch (_: Exception) {
@@ -665,6 +806,7 @@ class MainActivity : FlutterActivity() {
                             if (!keepOverlay) OverlayController.hide(this)
                             TaskRuntime.currentToken = ""
                             TaskRuntime.isPaused = false
+                            TaskRuntime.taskMiniWindowEnabled = false
                             TaskRuntime.pendingApprovalId = ""
                             TaskRuntime.pendingApprovalText = ""
                             result.success(true)
@@ -860,6 +1002,7 @@ class MainActivity : FlutterActivity() {
                     "isRunning" -> result.success(FocusCaptureService.isRunning)
                     "isPaused" -> result.success(FocusCaptureService.isPaused)
                     "deliveryStatus" -> result.success(FocusCaptureService.displayStatus())
+                    "resourceStatus" -> result.success(FocusCaptureService.resourceStatus())
                     "syncEnabled" -> {
                         FocusCaptureService.setSyncEnabled(call.argument<Boolean>("enabled") == true)
                         result.success(null)
@@ -933,6 +1076,56 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "pocket_agent/continuity_identity",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "currentDeviceId" -> try {
+                    result.success(ContinuityDeviceIdentity.current(applicationContext))
+                } catch (_: Exception) {
+                    result.error(
+                        "continuity_identity_failed",
+                        "无法读取或保存本机交接标识",
+                        null,
+                    )
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "pocket_agent/capsule_crypto",
+            io.flutter.plugin.common.StandardMethodCodec.INSTANCE,
+            flutterEngine.dartExecutor.binaryMessenger.makeBackgroundTaskQueue(),
+        ).setMethodCallHandler { call, result ->
+            val passphrase = call.argument<String>("passphrase")
+            try {
+                when (call.method) {
+                    "encrypt" -> {
+                        val plaintext = call.argument<String>("plaintext")
+                        if (passphrase == null || plaintext == null) {
+                            result.error("capsule_input", "胶囊输入无效", null)
+                        } else {
+                            result.success(CapsuleCrypto.encrypt(plaintext, passphrase))
+                        }
+                    }
+                    "decrypt" -> {
+                        val ciphertext = call.argument<String>("ciphertext")
+                        if (passphrase == null || ciphertext == null) {
+                            result.error("capsule_input", "胶囊输入无效", null)
+                        } else {
+                            result.success(CapsuleCrypto.decrypt(ciphertext, passphrase))
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (_: Exception) {
+                result.error("capsule_crypto", "胶囊加密、解密或认证失败", null)
+            }
+        }
     }
 
     /** 在后台线程执行 Shizuku shell 操作，再回主线程返回结果。 */
@@ -1102,6 +1295,24 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Android screen capture consent uses the activity result API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == speechRequestCode) {
+            val pending = pendingSpeechResult ?: return
+            pendingSpeechResult = null
+            if (resultCode != Activity.RESULT_OK) {
+                pending.success(mapOf("status" to "cancelled"))
+                return
+            }
+            val text = data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            pending.success(
+                if (text.isEmpty()) mapOf("status" to "empty")
+                else mapOf("status" to "ok", "text" to text)
+            )
+            return
+        }
         if (requestCode != screenCaptureRequestCode) return
 
         val pending = pendingFocusStart ?: return

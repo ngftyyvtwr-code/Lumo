@@ -50,6 +50,16 @@ void main() {
       expect(ocrHasText('not json'), isFalse);
     });
 
+    test('结构化 OCR 错误不直接展示其内部字段', () {
+      final out = formatOcrReceipt(jsonEncode({
+        'ok': false,
+        'error': {'message': 'synthetic-internal-detail'},
+      }));
+
+      expect(out, contains('〔OCR 不可用〕本机文字识别不可用'));
+      expect(out, isNot(contains('synthetic-internal-detail')));
+    });
+
     test('截断标记会写进回执；空行/脏数据被跳过', () {
       final raw = jsonEncode({
         'ok': true,

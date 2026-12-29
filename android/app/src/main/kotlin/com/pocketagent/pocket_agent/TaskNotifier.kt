@@ -91,6 +91,7 @@ object TaskNotifier {
             Notification.Builder(context)
         }
         b.setSmallIcon(R.drawable.ic_stat_pocket)
+        b.setVisibility(Notification.VISIBILITY_PRIVATE)
         b.setContentIntent(openAppPendingIntent(context))
         return b
     }
@@ -193,6 +194,16 @@ object TaskNotifier {
     }
 
     fun updateRunningNotification(context: Context, text: String, paused: Boolean) {
+        if (TaskRuntime.taskMiniWindowEnabled) {
+            val miniText = if (TaskRuntime.pendingApprovalId.isNotEmpty()) {
+                "等待你确认一项操作"
+            } else {
+                text
+            }
+            TaskMiniWindow.showOrUpdate(context, miniText, paused)
+        } else {
+            TaskMiniWindow.hide(context)
+        }
         try {
             val mgr = context.getSystemService(NotificationManager::class.java) ?: return
             mgr.notify(RUNNING_NOTIF_ID, buildRunningNotification(context, text, paused))
@@ -235,7 +246,6 @@ object TaskNotifier {
                 .setAutoCancel(true)
                 .setPriority(Notification.PRIORITY_MAX)
                 .setCategory(Notification.CATEGORY_MESSAGE)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setGroup("pocket_agent_approval_${approvalIntId(approvalId)}")
                 .setTimeoutAfter(32000L)
             val baseExtra = mapOf(
@@ -271,7 +281,10 @@ object TaskNotifier {
             mgr.notify(APPROVAL_TAG, approvalIntId(approvalId), b.build())
             true
         } catch (e: Exception) {
-            android.util.Log.e("TaskNotifier", "showApproval exception", e)
+            android.util.Log.e(
+                "TaskNotifier",
+                "approval notification failed (${e.javaClass.simpleName})"
+            )
             false
         }
     }

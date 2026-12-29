@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'workbuddy_page.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -10,12 +10,13 @@ import 'package:image_picker/image_picker.dart';
 import '../api.dart';
 import '../astrobox_bridge.dart';
 import '../models.dart';
+import '../model_nexus.dart';
 import '../phone_control.dart';
+import '../p2_capabilities.dart';
 import '../permission_guide.dart';
 import '../permission_policy.dart';
 import '../app_switch_guard.dart';
 import '../ocr_receipt.dart';
-import '../skills.dart';
 import '../skydive/dsl.dart';
 import '../skydive/executor.dart';
 import '../skydive/safety.dart';
@@ -26,6 +27,7 @@ import '../tools.dart';
 import '../workbuddy_config.dart';
 import '../workbuddy_ui.dart';
 import '../widgets/approval_sheet.dart';
+import '../widgets/ai_workspace_panel.dart';
 import '../widgets/composer.dart';
 import '../widgets/message_item.dart';
 import 'settings_page.dart';
@@ -33,6 +35,15 @@ import 'permission_page.dart';
 import 'session_drawer.dart';
 import 'memory_page.dart';
 import 'skills_page.dart';
+import 'checkpoints_page.dart';
+import 'workshop_page.dart';
+import 'horizon_page.dart';
+import 'comparison_page.dart';
+import 'atlas_page.dart';
+import 'dream_page.dart';
+import 'counterfactual_page.dart';
+import 'p2_capabilities_page.dart';
+import '../action_history.dart';
 
 class ChatPage extends StatefulWidget {
   final AppStore store;
@@ -52,11 +63,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   bool _busy = false;
   bool _optimizingPrompt = false;
+  bool _voiceInputBusy = false;
   bool _cancel = false;
   bool _paused = false;
   bool _steerInterrupt = false;
   String _stopSource = '';
   String _taskToken = '';
+  String _lastTaskProgress = '就绪';
   String _lastDenialReason = '';
   final Set<String> _turnAllowedKeys = <String>{};
   final Map<String, ValueNotifier<String?>> _activeApprovalSignals =
@@ -94,6 +107,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     PhoneControl.addControlListener(_onControlEvent);
+    PhoneControl.addAccessibilityListener(_onAccessibilityState);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (_startupPermissionChecked) return;
       _startupPermissionChecked = true;
@@ -134,6 +148,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (s.value == null) s.value = 'deny';
     }
     PhoneControl.removeControlListener(_onControlEvent);
+    PhoneControl.removeAccessibilityListener(_onAccessibilityState);
     if (_taskToken.isNotEmpty) PhoneControl.stopTaskService();
     WidgetsBinding.instance.removeObserver(this);
     _input.dispose();
@@ -163,7 +178,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           }
         }
       }
-      if (_fgLastExternalPkg.isNotEmpty) _fgRecentExternalPkgs.add(_fgLastExternalPkg);
+      if (_fgLastExternalPkg.isNotEmpty)
+        _fgRecentExternalPkgs.add(_fgLastExternalPkg);
     }
   }
 
@@ -301,8 +317,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       final reason =
           evaluateGlobalKey(keyName: action, userText: _guardContextText);
       if (reason != null) {
-        return jsonEncode(
-            {'ok': false, 'code': 'E07', 'blockedSwitch': true, 'error': reason});
+        return jsonEncode({
+          'ok': false,
+          'code': 'E07',
+          'blockedSwitch': true,
+          'error': reason
+        });
       }
     }
     return null;
@@ -439,6 +459,68 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _sendText(text, images);
   }
 
+  Future<void> _voiceInput() async {
+    if (_voiceInputBusy) return;
+    final available = await PhoneControl.hasSpeechActivity();
+    if (!mounted || _voiceInputBusy) return;
+    if (!available) {
+      _focus.requestFocus();
+      _snack('无法打开系统语音识别界面。可使用输入法的语音功能或直接打字。');
+      return;
+    }
+    final consent = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('语音输入说明'),
+        content: const Text(
+          '点继续后将使用系统语音识别，可能直接开始收音。系统识别服务可能在线处理音频。识别结果只填入输入框，不会自动发送给 Lumo。',
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(c).pop(false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.of(c).pop(true),
+              child: const Text('继续')),
+        ],
+      ),
+    );
+    if (consent != true || !mounted) return;
+    setState(() => _voiceInputBusy = true);
+    try {
+      final permission = await PhoneControl.requestMicPermission();
+      if (!mounted) return;
+      if (!permission.microphone) {
+        _snack('麦克风权限未授予，语音输入没有启动');
+        return;
+      }
+      final result = await PhoneControl.recognizeSpeech();
+      if (!mounted) return;
+      final status = (result['status'] ?? '').toString();
+      if (status == 'ok') {
+        final recognized = (result['text'] ?? '').toString().trim();
+        if (recognized.isEmpty) return;
+        final existing = _input.text.trimRight();
+        final combined =
+            existing.isEmpty ? recognized : '$existing\n$recognized';
+        _input.value = TextEditingValue(
+          text: combined,
+          selection: TextSelection.collapsed(offset: combined.length),
+        );
+        _focus.requestFocus();
+        _snack(_busy ? '语音已转成插话草稿；检查后点发送' : '语音已转成草稿；检查后点发送');
+      } else if (status != 'cancelled') {
+        final detail = (result['error'] ?? '').toString().trim();
+        if (status == 'unavailable') _focus.requestFocus();
+        _snack(status == 'empty'
+            ? '没有识别到语音'
+            : '系统语音识别不可用${detail.isEmpty ? '' : '：$detail'}。可用输入法语音或继续打字。');
+      }
+    } finally {
+      if (mounted) setState(() => _voiceInputBusy = false);
+    }
+  }
+
   void _sendText(String text, List<String> images) {
     if (text.isEmpty && images.isEmpty) return;
     final clean = text.trim();
@@ -498,8 +580,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _runAgent() async {
     if (_busy) return;
-    var channel = store.currentChannel;
-    if (channel == null) {
+    final selectedChannel = store.currentChannel;
+    if (selectedChannel == null) {
       session.messages.add(ChatMessage(
         id: newId(),
         role: 'assistant',
@@ -509,6 +591,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       setState(() {});
       return;
     }
+    var channel = selectedChannel;
     if (!channel.isWorkBuddyUi && channel.apiKey.isEmpty) {
       session.messages.add(ChatMessage(
         id: newId(),
@@ -584,7 +667,6 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           _scrollToEnd();
           return;
         }
-
         session.messages.remove(wbMsg);
         if (_cancel) {
           if (_stopSource.isEmpty) _stopSource = '手动停止';
@@ -649,91 +731,163 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         final apiMessages = await _buildApiMessages(
           includeImages: store.modelSeesImages(channel.model),
         );
+        final roundTools = presetUsesTools(session.preset)
+            ? builtinTools
+            : const <Map<String, dynamic>>[];
+        final hasImages =
+            session.messages.any((message) => message.images.isNotEmpty);
+        final routeCandidates = store.modelRouteCandidates(
+          channel,
+          allowAlternates: roundTools.isEmpty && !hasImages,
+        );
         var acc = '';
         var accReason = '';
         List<ToolCallInfo>? calls;
 
         var fatalApiError = false;
-        for (var apiTry = 0;; apiTry++) {
-          try {
-            await for (final d in ApiClient.chatStream(
-              channel: channel,
-              model: channel.model,
-              messages: apiMessages,
-              tools: presetUsesTools(session.preset)
-                  ? builtinTools
-                  : const <Map<String, dynamic>>[],
-              reasoningEffort: store.thinkingEffort,
-            )) {
-              if (_cancel || _steerInterrupt) break;
-              if (d.reasoning.isNotEmpty) {
-                accReason += d.reasoning;
-                assistant.reasoning = accReason;
-                setState(() {});
-                _scrollToEnd();
+        var requestSucceeded = false;
+        var routeIndex = 0;
+        var cacheHitShown = false;
+        while (routeIndex < routeCandidates.length &&
+            !requestSucceeded &&
+            !fatalApiError) {
+          final requestChannel = routeCandidates[routeIndex];
+          channel = requestChannel;
+          final routeWatch = Stopwatch()..start();
+          var apiTry = 0;
+          var switchToNextRoute = false;
+          while (!requestSucceeded && !fatalApiError) {
+            try {
+              await for (final d in ApiClient.chatStream(
+                channel: requestChannel,
+                model: requestChannel.model,
+                messages: apiMessages,
+                tools: roundTools,
+                reasoningEffort: store.thinkingEffort,
+                useResponseCache:
+                    store.neuralCacheEnabled && roundTools.isEmpty,
+              )) {
+                if (_cancel || _steerInterrupt) break;
+                if (d.fromCache && !cacheHitShown) {
+                  cacheHitShown = true;
+                  _snack('已使用本机精确缓存（本次未联网）');
+                  _syncTaskProgress('本机精确缓存命中', force: true);
+                }
+                if (d.reasoning.isNotEmpty) {
+                  accReason += d.reasoning;
+                  assistant.reasoning = accReason;
+                  setState(() {});
+                  _scrollToEnd();
+                }
+                if (d.text.isNotEmpty) {
+                  acc += d.text;
+                  assistant.content = acc;
+                  setState(() {});
+                  _scrollToEnd();
+                }
+                if (d.toolCalls != null) calls = d.toolCalls;
+                if ((d.text.isNotEmpty || d.reasoning.isNotEmpty) &&
+                    store.floatingOverlayEnabled) {
+                  final src = acc.isNotEmpty ? acc : accReason;
+                  final tail =
+                      src.length > 260 ? src.substring(src.length - 260) : src;
+                  _syncTaskProgress(
+                    acc.isNotEmpty ? '正在生成回复…' : '正在思考推理…',
+                    detail: tail,
+                  );
+                }
               }
-              if (d.text.isNotEmpty) {
-                acc += d.text;
-                assistant.content = acc;
-                setState(() {});
-                _scrollToEnd();
+              requestSucceeded = true;
+              if (!_cancel && !_steerInterrupt && !cacheHitShown) {
+                store.recordModelSuccess(
+                    requestChannel.id, routeWatch.elapsedMilliseconds);
               }
-              if (d.toolCalls != null) calls = d.toolCalls;
-              if ((d.text.isNotEmpty || d.reasoning.isNotEmpty) &&
-                  store.floatingOverlayEnabled) {
-                final src = acc.isNotEmpty ? acc : accReason;
-                final tail = src.length > 260
-                    ? src.substring(src.length - 260)
-                    : src;
-                _syncTaskProgress(
-                  acc.isNotEmpty ? '正在生成回复…' : '正在思考推理…',
-                  detail: tail,
-                );
-              }
-            }
-            break;
-          } catch (e) {
-            // 网络抖动 / 超时 / 限流 429 / 服务端 5xx 自动退避重试，不再一次报错就杀掉整个任务
-            if (!_cancel && isRetryableApiError(e) && apiTry < 3) {
-              final delay = apiRetryDelay(apiTry + 1);
-              assistant.streaming = false;
-              assistant.content =
-                  '🔄 网络波动，正在自动重试（第 ${apiTry + 1}/3 次，等待 ${delay.inSeconds} 秒）：${describeError(e)}';
-              store.touch(session);
-              setState(() {});
-              _syncTaskProgress('网络波动，自动重试中（${apiTry + 1}/3）…',
-                  force: true);
-              _scrollToEnd();
-              final endAt = DateTime.now().add(delay);
-              while (DateTime.now().isBefore(endAt) && !_cancel) {
-                await Future<void>.delayed(const Duration(milliseconds: 200));
-              }
-              if (_cancel) {
+              break;
+            } catch (e) {
+              // 网络抖动 / 超时 / 限流 429 / 服务端 5xx 自动退避重试。
+              if (!_cancel &&
+                  !_steerInterrupt &&
+                  isRetryableApiError(e) &&
+                  apiTry < 3) {
+                final delay = apiRetryDelay(apiTry + 1);
                 assistant.streaming = false;
-                assistant.content = '（已停止生成）';
+                assistant.content =
+                    '🔄 网络波动，正在自动重试（第 ${apiTry + 1}/3 次，等待 ${delay.inSeconds} 秒）：${describeError(e)}';
                 store.touch(session);
                 setState(() {});
+                _syncTaskProgress('网络波动，自动重试中（${apiTry + 1}/3）…', force: true);
+                _scrollToEnd();
+                final endAt = DateTime.now().add(delay);
+                while (DateTime.now().isBefore(endAt) &&
+                    !_cancel &&
+                    !_steerInterrupt) {
+                  await Future<void>.delayed(const Duration(milliseconds: 200));
+                }
+                if (_cancel || _steerInterrupt) {
+                  assistant.streaming = false;
+                  assistant.content = '（已停止生成）';
+                  store.touch(session);
+                  setState(() {});
+                  requestSucceeded = true;
+                  break;
+                }
+                acc = '';
+                accReason = '';
+                calls = null;
+                assistant.reasoning = '';
+                assistant.content = '';
+                assistant.streaming = true;
+                store.touch(session);
+                setState(() {});
+                apiTry++;
+                continue;
+              }
+
+              if (isRetryableApiError(e)) {
+                store.recordModelFailure(requestChannel.id);
+              }
+              final canSwitchChannel = !_cancel &&
+                  !_steerInterrupt &&
+                  isRetryableApiError(e) &&
+                  roundTools.isEmpty &&
+                  !hasImages &&
+                  acc.isEmpty &&
+                  accReason.isEmpty &&
+                  calls == null &&
+                  routeIndex + 1 < routeCandidates.length;
+              if (canSwitchChannel) {
+                routeIndex++;
+                channel = routeCandidates[routeIndex];
+                acc = '';
+                accReason = '';
+                calls = null;
+                assistant.reasoning = '';
+                assistant.content = '';
+                assistant.streaming = true;
+                store.touch(session);
+                setState(() {});
+                final policy = modelRoutePolicyFrom(store.modelRoutePolicy);
+                _snack('当前渠道暂不可用，按${policy.label}切换到「${channel.name}」');
+                _syncTaskProgress('切换备用模型渠道：${channel.name}', force: true);
+                switchToNextRoute = true;
                 break;
               }
-              acc = '';
-              accReason = '';
-              calls = null;
-              assistant.reasoning = '';
-              assistant.content = '';
-              assistant.streaming = true;
+
+              assistant.streaming = false;
+              final offlineHint =
+                  store.neuralCacheEnabled && isNetworkUnavailableError(e)
+                      ? '\n\n本机离线备用未命中：没有与当前完整上下文匹配的精确缓存。'
+                      : '';
+              assistant.content = acc.isEmpty
+                  ? '⚠️ 请求失败：${describeError(e)}$offlineHint'
+                  : '$acc\n\n⚠️ 请求中断：${describeError(e)}';
               store.touch(session);
               setState(() {});
-              continue;
+              fatalApiError = true;
+              break;
             }
-            assistant.streaming = false;
-            assistant.content = acc.isEmpty
-                ? '⚠️ 请求失败：${describeError(e)}'
-                : '$acc\n\n⚠️ 请求中断：${describeError(e)}';
-            store.touch(session);
-            setState(() {});
-            fatalApiError = true;
-            break;
           }
+          if (switchToNextRoute) continue;
         }
         if (fatalApiError) break;
 
@@ -815,6 +969,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               holder = assistant;
               holder.toolCall = call;
               holder.toolStatus = 'pending';
+              store.touch(session);
               setState(() {});
             } else {
               holder = ChatMessage(
@@ -830,6 +985,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               _scrollToEnd();
             }
 
+            final beforeApproval = store.policyFor(session);
+            final trace = actionHistory.nextBatch();
+            final elapsed = Stopwatch()..start();
             String decision;
             try {
               decision = await _askApproval(call);
@@ -837,7 +995,36 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               _lastDenialReason = '审批流程异常：$e';
               decision = 'deny';
             }
-            if (_cancel && decision != 'allow') decision = 'deny';
+            if (decision != 'deny' && !_cancel && !isReadOnlyTool(call.name)) {
+              holder.toolStatus = 'executing';
+              try {
+                await store.save(requireWrite: true);
+              } catch (_) {
+                _lastDenialReason = '无法保存执行状态，已停止本次操作';
+                decision = 'deny';
+              }
+              if (!mounted) return;
+              if (store.sessionById(session.id) != session) {
+                _cancel = true;
+              }
+            }
+            if (decision != 'deny') await _waitIfPaused();
+            final currentPolicy = store.policyFor(session);
+            if (!isReadOnlyTool(call.name) &&
+                (currentPolicy.isReadOnly ||
+                    currentPolicy.mode != beforeApproval.mode ||
+                    currentPolicy.phoneConfirm !=
+                        beforeApproval.phoneConfirm)) {
+              _lastDenialReason = '审批期间权限已变更，请重新发起操作';
+              decision = 'deny';
+            }
+            if (_cancel) decision = 'deny';
+            actionHistory.add(ActionRecord(
+                trace,
+                1,
+                elapsed.elapsedMilliseconds,
+                'tool',
+                decision == 'deny' ? (_cancel ? 'E11' : 'E12') : 'authorized'));
             if (decision == 'deny' && _cancel) {
               holder.toolStatus = 'denied';
               session.messages.add(ChatMessage(
@@ -869,19 +1056,6 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             holder.toolStatus = 'allowed';
             setState(() {});
 
-            await _waitIfPaused();
-            if (_cancel) {
-              holder.toolStatus = 'denied';
-              session.messages.add(ChatMessage(
-                id: newId(),
-                role: 'tool',
-                content: '（已取消：任务被停止，未执行该工具）',
-                toolCallId: call.id,
-              ));
-              store.touch(session);
-              setState(() {});
-              break;
-            }
             _syncTaskProgress('执行工具：${call.name}', force: true);
             String result;
             try {
@@ -966,14 +1140,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             ));
             store.touch(session);
             setState(() {});
-            _syncTaskProgress(
-                '模型未调用工具，自动提醒继续执行（$autoContinueStreak/2）…',
+            _syncTaskProgress('模型未调用工具，自动提醒继续执行（$autoContinueStreak/2）…',
                 force: true);
             continue;
           }
           if (acc.trim().isEmpty) {
-            assistant.content =
-                '（模型连续未返回有效内容，已自动重试恢复。可回复「继续」接着执行）';
+            assistant.content = '（模型连续未返回有效内容，已自动重试恢复。可回复「继续」接着执行）';
             store.touch(session);
             setState(() {});
           }
@@ -1155,6 +1327,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   // ---------- P0：统一停止 / 暂停 / 保活 / 悬浮胶囊 / 通知栏审批 / 插话 / 技能回放 ----------
 
+  void _onAccessibilityState(PhoneControlStatus status) {
+    if (!mounted ||
+        !shouldStopForAccessibilityLoss(status: status, taskActive: _busy)) {
+      return;
+    }
+    // 权限撤销/服务解绑是内部强制停止来源，不经过 UI 误触保护窗口。
+    _requestStop('系统无障碍授权已撤销');
+  }
+
   void _onControlEvent(Map<String, dynamic> ev) {
     if (!mounted) return;
     final type = (ev['type'] ?? '').toString();
@@ -1216,7 +1397,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     // 注意：系统安全闸、内部强制中止等非 UI 按钮来源不在此列，照常立即停。
     if (_isUiStopSource(source)) {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final dartTouchMs = PhoneControl.lastAgentTouchAt?.millisecondsSinceEpoch ?? 0;
+      final dartTouchMs =
+          PhoneControl.lastAgentTouchAt?.millisecondsSinceEpoch ?? 0;
       final nTouch = nativeTouchEndMs ?? 0;
       final lastTouchMs = dartTouchMs > nTouch ? dartTouchMs : nTouch;
       // nativeTouchEndMs 在原生是「预计结束 + 500ms」，此处用统一窗口判断
@@ -1248,7 +1430,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     for (final s in _activeApprovalSignals.values.toList()) {
       if (s.value == null) s.value = 'deny';
     }
-    PhoneControl.updateTaskService('正在停止…', paused: false, overlay: store.floatingOverlayEnabled);
+    PhoneControl.updateTaskService('正在停止…',
+        paused: false, overlay: store.floatingOverlayEnabled);
     setState(() {});
   }
 
@@ -1260,15 +1443,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _startTaskControls(String text) async {
     _taskToken = 'tk_${DateTime.now().millisecondsSinceEpoch}';
+    _lastTaskProgress = text;
     _lastControlSyncAt = null;
     if (store.foregroundServiceEnabled) {
       await PhoneControl.startTaskService(
         token: _taskToken,
         text: text,
         overlay: store.floatingOverlayEnabled,
+        miniWindow: store.taskMiniWindowEnabled,
       );
     } else if (store.floatingOverlayEnabled) {
-      await PhoneControl.showTaskOverlay(text, paused: false, token: _taskToken);
+      await PhoneControl.showTaskOverlay(text,
+          paused: false, token: _taskToken);
     }
   }
 
@@ -1278,6 +1464,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         token: _taskToken,
         text: text,
         overlay: store.floatingOverlayEnabled,
+        miniWindow: store.taskMiniWindowEnabled,
       );
     } else if (store.floatingOverlayEnabled) {
       PhoneControl.updateTaskService(text, paused: _paused, overlay: true);
@@ -1293,8 +1480,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
     _lastControlSyncAt = now;
     final label = _paused ? '⏸ $text' : text;
+    _lastTaskProgress = label;
+    if (mounted) setState(() {});
     if (store.foregroundServiceEnabled) {
-      PhoneControl.updateTaskService(label, paused: _paused, overlay: store.floatingOverlayEnabled);
+      PhoneControl.updateTaskService(label,
+          paused: _paused, overlay: store.floatingOverlayEnabled);
     } else if (store.floatingOverlayEnabled) {
       PhoneControl.updateTaskService(label, paused: _paused, overlay: true);
     }
@@ -1339,10 +1529,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (watchText != null &&
           watchText.isNotEmpty &&
           !watchText.startsWith('⚠')) {
-        unawaited(AstroBoxBridge.sendNotification(watchText).catchError((_) {}));
+        unawaited(
+            AstroBoxBridge.sendNotification(watchText).catchError((_) {}));
       }
     }
-    if (mounted) setState(() => _busy = false);
+    if (mounted) {
+      setState(() {
+        _busy = false;
+        _lastTaskProgress = _cancel ? '任务已停止' : '任务已结束';
+      });
+    }
     if (_cancel) {
       final src = _stopSource.isEmpty ? '手动停止' : _stopSource;
       final last = session.messages.isEmpty ? null : session.messages.last;
@@ -1493,13 +1689,20 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         'error': '技能「${sk.title}」已被停用（可在 记忆/技能 页重新开启）'
       };
     }
-    DslBatch batch;
+    late final SkillRunPermit permit;
     try {
-      batch = renderSkillBatch(sk, args);
+      permit =
+          await SkillRunPermit.open(sk, args, () => store.findSkill(sk.id));
     } on FormatException catch (e) {
       return {'ok': false, 'code': 'E01', 'error': e.message};
+    } catch (_) {
+      return {
+        'ok': false,
+        'code': 'E07',
+        'error': '技能已停用、更改或隔离，或隔离状态无法核实。请在技能隔离页复核。'
+      };
     }
-
+    final batch = permit.batch;
     final budget = Stopwatch()..start();
     final inner = DslExecutor(
       autoApproveAll: store.autoApproveAllTools,
@@ -1509,7 +1712,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       addMemory: (t) => store.addMemory(t),
       removeMemoryByKeyword: (k) => store.removeMemoriesByKeyword(k),
       shouldStop: () =>
-          _cancel || _steerInterrupt || budget.elapsedMilliseconds > 90000,
+          _cancel ||
+          _steerInterrupt ||
+          !mounted ||
+          permit.revoked ||
+          budget.elapsedMilliseconds > 90000,
+      guardAction: _guardDslAction,
+      switchGuard: _guardToolSwitch,
       waitIfPaused: _waitIfPaused,
       onProgress: (s) => _syncTaskProgress('[技能·${sk.title}] $s', force: true),
     );
@@ -1537,7 +1746,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       }
     }
 
-    final cancelled = _cancel || _steerInterrupt || res.acks.any((a) => a.code == 'E11');
+    final cancelled =
+        _cancel || _steerInterrupt || res.acks.any((a) => a.code == 'E11');
     final summary = ok
         ? '技能「${sk.title}」本地回放完成（$doneOk/${batch.actions.length} 步全部成功，未额外消耗模型轮次）'
         : (cancelled
@@ -1786,8 +1996,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     String two(int v) => v.toString().padLeft(2, '0');
     final hasImgNow = _taskUserHasImages ||
         session.messages.any((m) =>
-            m.role == 'user' && !m.content.startsWith('〔') && m.images.isNotEmpty);
-    final ansIntent = hasImgNow || _looksLikeAnswerQuestion(_userInstructionText);
+            m.role == 'user' &&
+            !m.content.startsWith('〔') &&
+            m.images.isNotEmpty);
+    final ansIntent =
+        hasImgNow || _looksLikeAnswerQuestion(_userInstructionText);
     // 用户明确点名的 App：优先看最新指令；只有最新一句是「作答/继续/做完」这类短跟进时，
     // 才沿用本会话最近原话里的点名（避免把很久以前提过的 App 当成本轮目标）。
     var namedApp = detectExplicitAppMention(_userInstructionText);
@@ -1906,7 +2119,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final desc = action.verb == 'call'
         ? '${action.toolName ?? action.text ?? ''} ${action.toolArgs ?? ''}'
         : (action.selector?.display ?? action.text ?? action.keyName ?? '');
-    final shortDesc = desc.trim().length > 28 ? '${desc.trim().substring(0, 28)}…' : desc.trim();
+    final shortDesc = desc.trim().length > 28
+        ? '${desc.trim().substring(0, 28)}…'
+        : desc.trim();
     _syncTaskProgress(
         '等待确认：${action.verb}${shortDesc.isEmpty ? '' : ' $shortDesc'}',
         force: true);
@@ -2073,9 +2288,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               if ((d.text.isNotEmpty || d.reasoning.isNotEmpty) &&
                   store.floatingOverlayEnabled) {
                 final src = acc.isNotEmpty ? acc : accReason;
-                final tail = src.length > 260
-                    ? src.substring(src.length - 260)
-                    : src;
+                final tail =
+                    src.length > 260 ? src.substring(src.length - 260) : src;
                 _syncTaskProgress(
                   acc.isNotEmpty ? '正在决策下一步（DSL）…' : '正在思考…',
                   detail: tail,
@@ -2100,21 +2314,25 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               break;
             }
             // 超时 / 网络断连 / 限流 429 / 服务端 5xx：自动退避重试最多 3 次，不再一次报错直接终止任务
-            if (!_cancel && isRetryableApiError(e) && apiTry < 3) {
+            if (!_cancel &&
+                !_steerInterrupt &&
+                isRetryableApiError(e) &&
+                apiTry < 3) {
               final delay = apiRetryDelay(apiTry + 1);
               assistant.streaming = false;
               assistant.content =
                   '🔄 网络波动，正在自动重试（第 ${apiTry + 1}/3 次，等待 ${delay.inSeconds} 秒）：${describeError(e)}';
               store.touch(session);
               setState(() {});
-              _syncTaskProgress('网络波动，自动重试中（${apiTry + 1}/3）…',
-                  force: true);
+              _syncTaskProgress('网络波动，自动重试中（${apiTry + 1}/3）…', force: true);
               _scrollToEnd();
               final endAt = DateTime.now().add(delay);
-              while (DateTime.now().isBefore(endAt) && !_cancel) {
+              while (DateTime.now().isBefore(endAt) &&
+                  !_cancel &&
+                  !_steerInterrupt) {
                 await Future<void>.delayed(const Duration(milliseconds: 200));
               }
-              if (_cancel) {
+              if (_cancel || _steerInterrupt) {
                 assistant.streaming = false;
                 assistant.content = '（已停止生成）';
                 store.touch(session);
@@ -2225,8 +2443,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           try {
             // 不再用 25s 硬 timeout 放弃 Future（否则底层仍在点屏、下一轮又去点互相抢屏）；
             // 改为依靠执行器内的 TTL 预算与 shouldStop 协作停止，插话/手动停止同样立刻生效。
-            res = await exec
-                .submit(batch, id: 'r${DateTime.now().millisecondsSinceEpoch}_$round');
+            res = await exec.submit(batch,
+                id: 'r${DateTime.now().millisecondsSinceEpoch}_$round');
           } catch (e) {
             res = DslBatchResult(
               id: 'err_${DateTime.now().millisecondsSinceEpoch}',
@@ -2390,6 +2608,29 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               builder: (_) => SkillsPage(store: store),
             ));
           },
+          onOpenWorkshop: () {
+            Navigator.of(context).pop();
+            Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => PocketWorkshopPage(store: store),
+            ));
+          },
+          onOpenHorizon: () {
+            Navigator.of(context).pop();
+            Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => HorizonPage(
+                store: store,
+                currentSession: session,
+                onOpenSession: (sourceSession) {
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => ChatPage(
+                      store: store,
+                      session: sourceSession,
+                    ),
+                  ));
+                },
+              ),
+            ));
+          },
           onOpenWorkBuddy: () {
             Navigator.of(context).pop();
             Navigator.of(context).push(MaterialPageRoute(
@@ -2428,12 +2669,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                     ),
                   ),
                   const SizedBox(width: 5),
-                  Text(
-                    channel == null ? '未配置渠道' : channel.name,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: scheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w400,
+                  Flexible(
+                    child: Text(
+                      channel == null ? '未配置渠道' : channel.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w400,
+                      ),
                     ),
                   ),
                 ],
@@ -2442,6 +2687,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           ),
           actions: [
             _modelChip(),
+            if (MediaQuery.sizeOf(context).width < 920)
+              IconButton(
+                icon: const Icon(Icons.view_sidebar_outlined, size: 20),
+                tooltip: '打开 AI 工作区',
+                onPressed: _openAiWorkspace,
+              ),
+            IconButton(
+              icon: const Icon(Icons.history_rounded, size: 20),
+              tooltip: '任务版本 / 检查点',
+              onPressed: _openCheckpoints,
+            ),
             IconButton(
               icon: const Icon(Icons.edit_square, size: 20),
               tooltip: '新建对话',
@@ -2450,72 +2706,174 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             const SizedBox(width: 4),
           ],
         ),
-        body: Column(
-          children: [
-            // 对话进行中也能随时改「这次对话的预设 / 权限」（首页空状态里还有 Agent 选择 chip）
-            if (session.messages.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
-                child: Row(
-                  children: [
-                    _homeChip(
-                      icon: presetIcons[session.preset] ?? Icons.tune_rounded,
-                      label: presetTitle(session.preset),
-                      onTap: () async {
-                        final changed =
-                            await showConversationPresetSheet(context, store, session);
-                        if (changed && mounted) setState(() {});
-                      },
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            final mainWorkspace = Column(
+              children: [
+                if (constraints.maxWidth >= 920)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        '主工作区 · 对话与输入',
+                        style: Theme.of(context).textTheme.labelMedium,
+                      ),
                     ),
-                    _homeChip(
-                      icon: permIcons[store.effectivePermissionMode(session)] ??
-                          Icons.shield_outlined,
-                      label: permTitle(store.effectivePermissionMode(session)),
-                      onTap: () async {
-                        final changed =
-                            await showConversationPermissionSheet(context, store, session);
-                        if (changed && mounted) setState(() {});
-                      },
+                  ),
+                // 对话进行中也能随时改「这次对话的预设 / 权限」（首页空状态里还有 Agent 选择 chip）
+                if (session.messages.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
+                    child: Row(
+                      children: [
+                        _homeChip(
+                          icon:
+                              presetIcons[session.preset] ?? Icons.tune_rounded,
+                          label: presetTitle(session.preset),
+                          onTap: () async {
+                            final changed = await showConversationPresetSheet(
+                                context, store, session);
+                            if (changed && mounted) setState(() {});
+                          },
+                        ),
+                        _homeChip(
+                          icon: permIcons[
+                                  store.effectivePermissionMode(session)] ??
+                              Icons.shield_outlined,
+                          label:
+                              permTitle(store.effectivePermissionMode(session)),
+                          onTap: () async {
+                            final changed =
+                                await showConversationPermissionSheet(
+                                    context, store, session);
+                            if (changed && mounted) setState(() {});
+                          },
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
+                Expanded(
+                  child:
+                      session.messages.isEmpty ? _emptyState() : _messageList(),
                 ),
-              ),
-            Expanded(
-              child: session.messages.isEmpty ? _emptyState() : _messageList(),
-            ),
-            SafeArea(
-              top: false,
-              child: Composer(
-                controller: _input,
-                focusNode: _focus,
-                images: _images,
-                busy: _busy,
-                thinkingEffort: store.thinkingEffort,
-                thinkingExpanded: _thinkingOpen,
-                onToggleThinking: () =>
-                    setState(() => _thinkingOpen = !_thinkingOpen),
-                onSelectThinking: (v) {
-                  store.setThinkingEffort(v);
-                  setState(() => _thinkingOpen = false);
-                },
-                onPickImage: _pickImages,
-                onRemoveImage: (p) => setState(() => _images.remove(p)),
-                onSend: _send,
-                optimizingPrompt: _optimizingPrompt,
-                onOptimizePrompt: _optimizePrompt,
-                paused: _paused,
-                onTogglePause: _togglePauseLocal,
-                onOpenSkills: _openSkillsPage,
-                onStop: (src) {
-                  _requestStop(src);
-                  _snack('已请求停止当前任务');
-                },
-              ),
-            ),
-          ],
+                SafeArea(
+                  top: false,
+                  child: Composer(
+                    controller: _input,
+                    focusNode: _focus,
+                    images: _images,
+                    busy: _busy,
+                    thinkingEffort: store.thinkingEffort,
+                    thinkingExpanded: _thinkingOpen,
+                    onToggleThinking: () =>
+                        setState(() => _thinkingOpen = !_thinkingOpen),
+                    onSelectThinking: (v) {
+                      store.setThinkingEffort(v);
+                      setState(() => _thinkingOpen = false);
+                    },
+                    onPickImage: _pickImages,
+                    onRemoveImage: (p) => setState(() => _images.remove(p)),
+                    onSend: _send,
+                    onVoiceInput: _voiceInput,
+                    voiceInputBusy: _voiceInputBusy,
+                    optimizingPrompt: _optimizingPrompt,
+                    onOptimizePrompt: _optimizePrompt,
+                    paused: _paused,
+                    onTogglePause: _togglePauseLocal,
+                    onOpenSkills: _openSkillsPage,
+                    onStop: (src) {
+                      _requestStop(src);
+                      _snack('已请求停止当前任务');
+                    },
+                  ),
+                ),
+              ],
+            );
+            if (constraints.maxWidth < 920) return mainWorkspace;
+            return Row(
+              children: [
+                Expanded(child: mainWorkspace),
+                Container(width: 1, color: scheme.outlineVariant),
+                SizedBox(width: 320, child: _buildAiWorkspacePanel()),
+              ],
+            );
+          },
         ),
       ),
     );
+  }
+
+  AiWorkspacePanel _buildAiWorkspacePanel() => AiWorkspacePanel(
+        onCounterfactual: () => Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => CounterfactualPage(
+            store: store,
+            session: session,
+            onUseDraft: _useCounterfactualDraft,
+          ),
+        )),
+        onDream: () => Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) =>
+              DreamPage(store: store, session: session, busy: () => _busy),
+        )),
+        onAtlas: () => Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => AtlasPage(store: store, session: session),
+        )),
+        onCompare: () => Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => ComparisonPage(channels: store.channels),
+        )),
+        onP2Capabilities: () => Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => P2CapabilitiesPage(store: store),
+        )),
+        modelLabel: store.currentChannel?.name ?? '未配置渠道',
+        permissionLabel: permTitle(store.effectivePermissionMode(session)),
+        taskRunning: _busy,
+        taskPaused: _paused,
+        taskProgress: _lastTaskProgress,
+        taskMiniWindowEnabled: store.taskMiniWindowEnabled,
+        systemIslandEnabled: store.floatingOverlayEnabled,
+        onTogglePause: _busy ? _togglePauseLocal : null,
+        onStop: _busy
+            ? () {
+                _requestStop('AI工作区');
+                _snack('已请求停止当前任务');
+              }
+            : null,
+      );
+
+  void _useCounterfactualDraft(String text) {
+    _input.value = TextEditingValue(
+        text: text, selection: TextSelection.collapsed(offset: text.length));
+    Navigator.of(context).pop();
+    _snack('方案已放入聊天草稿。发送时会重新检查页面和权限。');
+  }
+
+  Future<void> _openAiWorkspace() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) => SizedBox(
+        height: MediaQuery.sizeOf(sheetContext).height * 0.78,
+        child: _buildAiWorkspacePanel(),
+      ),
+    );
+  }
+
+  Future<void> _openCheckpoints() async {
+    if (_busy) {
+      _snack('任务运行中，请先暂停或停止，再创建检查点。');
+      return;
+    }
+    final restored = await Navigator.of(context).push<ChatSession>(
+      MaterialPageRoute(
+        builder: (_) => CheckpointsPage(store: store, session: session),
+      ),
+    );
+    if (!mounted || restored == null) return;
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => ChatPage(store: store, session: restored),
+    ));
   }
 
   Widget _modelChip() {
@@ -2587,7 +2945,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            Icon(Icons.expand_more_rounded, size: 16, color: scheme.onSurfaceVariant),
+            Icon(Icons.expand_more_rounded,
+                size: 16, color: scheme.onSurfaceVariant),
           ],
         ),
       ),
@@ -2683,11 +3042,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   Icons.shield_outlined,
               label: permTitle(store.effectivePermissionMode(session)),
               onTap: () async {
-                final changed =
-                    await showConversationPermissionSheet(context, store, session);
+                final changed = await showConversationPermissionSheet(
+                    context, store, session);
                 if (changed && mounted) {
                   setState(() {});
-                  _snack('本次对话权限：${permTitle(store.effectivePermissionMode(session))}');
+                  _snack(
+                      '本次对话权限：${permTitle(store.effectivePermissionMode(session))}');
                 }
               },
             ),
@@ -2846,8 +3206,8 @@ class _SkydiveReceiptCardState extends State<_SkydiveReceiptCard> {
     return Align(
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
-        constraints: BoxConstraints(
-            maxWidth: MediaQuery.of(context).size.width * 0.82),
+        constraints:
+            BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.82),
         child: Material(
           color: dark
               ? Colors.white.withValues(alpha: 0.05)
@@ -2876,9 +3236,7 @@ class _SkydiveReceiptCardState extends State<_SkydiveReceiptCard> {
                             ? Icons.check_circle_outline_rounded
                             : Icons.error_outline_rounded,
                         size: 15,
-                        color: isOk
-                            ? scheme.primary
-                            : const Color(0xFFE67E22),
+                        color: isOk ? scheme.primary : const Color(0xFFE67E22),
                       ),
                       const SizedBox(width: 6),
                       Flexible(
@@ -3096,10 +3454,12 @@ class _ModelSheetState extends State<_ModelSheet> {
               secondary: Icon(Icons.image_not_supported_outlined,
                   size: 20, color: scheme.onSurfaceVariant),
               title: const Text('该模型看不到图片（用本机 OCR）',
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                  style:
+                      TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
               subtitle: Text(
                 '纯文本模型：截图/附图先在本机 OCR 成文字和坐标再发给它，不再发送图片',
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                style:
+                    TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
               ),
               value: !store.modelSeesImages(curModel),
               onChanged: (v) =>
@@ -3138,11 +3498,33 @@ bool looksLikeUnfinishedPlan(String raw) {
   final t = raw.trim();
   if (t.isEmpty || t.length > 180) return false;
   const actionWords = [
-    '打开', '点击', '查看', '进入', '完成', '执行', '检查', '操作', '截屏', '看看', '搜索', '练习'
+    '打开',
+    '点击',
+    '查看',
+    '进入',
+    '完成',
+    '执行',
+    '检查',
+    '操作',
+    '截屏',
+    '看看',
+    '搜索',
+    '练习'
   ];
   const intentWords = [
-    '我现在', '我先', '接下来我', '我将', '让我', '下面我', '我准备',
-    '现在为你', '正在为你', '稍等', '马上为你', '首先我', '第一步'
+    '我现在',
+    '我先',
+    '接下来我',
+    '我将',
+    '让我',
+    '下面我',
+    '我准备',
+    '现在为你',
+    '正在为你',
+    '稍等',
+    '马上为你',
+    '首先我',
+    '第一步'
   ];
   final hasIntent = intentWords.any(t.contains);
   final hasAction = actionWords.any(t.contains);
@@ -3251,7 +3633,8 @@ class _ConfirmDialogState extends State<_ConfirmDialog> {
           Icon(isL3 ? Icons.gpp_maybe_rounded : Icons.shield_outlined,
               color: isL3 ? Colors.orange.shade800 : scheme.primary, size: 24),
           const SizedBox(width: 8),
-          Expanded(child: Text(widget.title, style: const TextStyle(fontSize: 17))),
+          Expanded(
+              child: Text(widget.title, style: const TextStyle(fontSize: 17))),
         ],
       ),
       content: SingleChildScrollView(
@@ -3312,7 +3695,8 @@ class _ConfirmDialogState extends State<_ConfirmDialog> {
           children: [
             TextButton(
               onPressed: () => _pick('deny'),
-              child: const Text('拒绝', style: TextStyle(color: Color(0xFFE5484D))),
+              child:
+                  const Text('拒绝', style: TextStyle(color: Color(0xFFE5484D))),
             ),
             if (widget.allowTurn)
               TextButton(

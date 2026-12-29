@@ -13,7 +13,10 @@ String formatOcrReceipt(String rawOcr, {int ox = 0, int oy = 0}) {
     if (d is Map) m = Map<String, dynamic>.from(d);
   } catch (_) {}
   if (m['ok'] != true) {
-    final err = (m['error'] ?? '本机文字识别不可用').toString();
+    final rawError = m['error'];
+    final err = rawError is String && rawError.trim().isNotEmpty
+        ? rawError
+        : '本机文字识别不可用';
     return '〔OCR 不可用〕$err（当前模型不支持图片输入，看不到截图内容）';
   }
   final rawLines = m['lines'];

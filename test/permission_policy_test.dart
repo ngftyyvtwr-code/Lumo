@@ -138,6 +138,32 @@ void main() {
       expect(isMutatingDslVerb('tap'), isTrue);
       expect(isMutatingDslVerb('shot'), isFalse);
     });
+
+    test('仅可查看档拒绝记忆和技能的持久化修改', () {
+      const policy = PermissionPolicy(mode: permReadonly);
+      for (final name in <String>[
+        'memory_save',
+        'memory_forget',
+        'skill_save',
+        'skill_run',
+      ]) {
+        final readOnlyAction = isReadOnlyTool(name);
+        expect(readOnlyAction, isFalse, reason: '$name mutates local state');
+        expect(
+          policy.decide(
+            level: 'L0',
+            safetyAllowed: true,
+            isPhone: false,
+            readOnlyAction: readOnlyAction,
+          ),
+          decisionDeny,
+          reason: '$name must be denied in read-only mode',
+        );
+      }
+      expect(isReadOnlyTool('skill_list'), isTrue);
+      expect(permDesc(permReadonly), contains('不执行手机操作'));
+      expect(permDesc(permReadonly), contains('不保存或删除记忆/技能'));
+    });
   });
 
   group('对话预设', () {
@@ -192,8 +218,12 @@ void main() {
           return true;
         },
       );
-      exec.debugSetSnapshot(UiSnapshot.fromDump(
-          {'package': 'com.android.launcher', 'w': 1080, 'h': 2400, 'nodes': []}, 1));
+      exec.debugSetSnapshot(UiSnapshot.fromDump({
+        'package': 'com.android.launcher',
+        'w': 1080,
+        'h': 2400,
+        'nodes': []
+      }, 1));
       final res = await exec.submit(DslParser.parse('open "com.example.app"'));
       expect(res.acks.length, 1);
       expect(res.acks.first.code, 'E12');

@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../api.dart' show shortText;
 import '../models.dart';
@@ -147,6 +147,8 @@ class MessageItem extends StatelessWidget {
   Widget _toolCard(BuildContext context, ToolCallInfo call, String? status) {
     final scheme = Theme.of(context).colorScheme;
     final (label, color, icon) = switch (status) {
+      'interrupted' => ('结果未知', scheme.error, Icons.warning_amber_rounded),
+      'executing' => ('准备执行', scheme.primary, Icons.hourglass_top),
       'allowed' => ('已允许', const Color(0xFF2E9E6B), Icons.check_circle_outline),
       'denied' => ('已拒绝', scheme.error, Icons.block_outlined),
       _ => ('待批准', const Color(0xFFE08A00), Icons.lock_clock),

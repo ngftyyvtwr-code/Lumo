@@ -68,6 +68,22 @@
 | WorkBuddy 通道 | 以 UI 驱动方式接入 WorkBuddy App 页面（`lib/workbuddy_ui.dart`），不接额外 API |
 | 应用切换守卫 | 任务执行期间检测并拦截被其他 App 抢占后的自动跳转（`lib/app_switch_guard.dart`） |
 
+### 认知与可靠性扩展（P0–P3 迭代）
+
+| 模块 | 说明 |
+|---|---|
+| 任务检查点 / 版本历史 | 对话页「任务版本 / 检查点」（`lib/pages/checkpoints_page.dart`）：保存消息快照、只读回放、恢复到独立分支且不重复外部工具调用；不可用时拒绝恢复 |
+| 隐私保护 | API Key 与长期记忆可加密保存；错误显示与 WorkBuddy 配置均有隐私测试（`lib/error_display.dart`、`lib/workbuddy_config.dart`、`test/workbuddy_config_privacy_test.dart`） |
+| 长期计划与下一步（Horizon / Dream） | 长期计划页支持引用当前会话消息、维护下一步与计划上限（`lib/pages/horizon_page.dart`）；Dream 页可提出下一步候选并确认后更新计划（`lib/pages/dream_page.dart`） |
+| 场景图谱与操作记录 | Atlas 页展示场景关联关系与本地操作元数据（`lib/scene_atlas.dart`、`lib/action_history.dart`、`lib/pages/atlas_page.dart`），不持久化敏感参数 |
+| 记忆保险库 | 长期记忆可经 Android Keystore AES-GCM 加密落盘（`lib/memory_vault.dart`） |
+| 跨设备接力与胶囊迁移 | Continuity 配对与签名接力协议（`lib/continuity_*.dart`，配对密钥 Keystore 加密、重放保护）；DNA Capsule 口令加密导出/导入，先预览差异再合并（`lib/p2_capsule.dart`、`lib/capsule_import.dart`） |
+| 模型对比与 Nexus | 多模型候选回答竞技场评分（`lib/model_comparison.dart`、`lib/pages/comparison_page.dart`）；本机工作站地址安全校验（`lib/model_nexus.dart`） |
+| 反事实模拟 | 执行前对候选步骤做审批/阻止/TTL 模拟（`lib/counterfactual.dart`、`lib/pages/counterfactual_page.dart`） |
+| 认知能力实验室 | P2 实验室（`lib/pages/p2_capabilities_page.dart`）：Forge 技能生成与流程压缩、Evolution 分支/签名/回滚、Arena 标准测评与评分板、Immune 技能异常隔离、DNA Capsule 加密迁移、Lens 摄像头理解与角色配置 |
+| 本地微应用工坊 | Pocket Workshop（`lib/pages/workshop_page.dart`）创建声明式本地微应用：不暴露源码、网络请求、手机操控或跨应用状态 |
+| 调试构建隔离 | debug 构建使用 `.debug` 包名后缀与独立的调试服务名称（`android/app/build.gradle.kts`、`android/app/src/debug/`） |
+
 ---
 
 ## 二、权限与隐私
@@ -133,11 +149,14 @@
 │   ├── focus_mode_bridge.dart       # 专注模式通道
 │   ├── shizuku_bridge.dart          # 深层权限（Shizuku）通道
 │   ├── workbuddy_*.dart             # WorkBuddy UI 驱动通道
+│   ├── p2_capabilities.dart / p2_capsule.dart / p2_lens.dart # P2 认知能力与胶囊
+│   ├── continuity_*.dart            # 跨设备接力协议（身份、配对存储、重放防护）
+│   ├── memory_vault.dart / scene_atlas.dart / dream.dart / counterfactual.dart / model_comparison.dart / model_nexus.dart / flow_compiler.dart / capsule_import.dart / skill_release.dart # 认知与可靠性模块
 │   ├── skydive/                     # DSL 解析、执行器、快照、安全闸、出牌决策
 │   ├── plugins/netpen_plugin.dart   # NetPen 插件桥接（127.0.0.1:8799）
-│   ├── pages/                       # 聊天页、设置页、会话抽屉、记忆页、技能页等
-│   └── widgets/                     # Markdown 渲染、消息项、审批面板、输入区、专注卡片、深层权限卡片
-├── test/                            # 单元测试（权限策略、应用切换、DSL、安全、OCR 回执、手环同步等 139 项）
+│   ├── pages/                       # 聊天页、设置页、会话抽屉、记忆页、技能页，以及检查点/长期计划/Dream/Atlas/微应用工坊/P2 实验室等页面
+│   └── widgets/                     # Markdown 渲染、消息项、审批面板、输入区、专注卡片、深层权限卡片、AI 工作区面板
+├── test/                            # 单元测试与真机 QA 辅助脚本（权限策略、安全闸、DSL、OCR 回执、检查点、模型对比、接力协议等）
 ├── pubspec.yaml
 └── README.md
 ```

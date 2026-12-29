@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 
@@ -58,6 +58,7 @@ class MarkdownText extends StatelessWidget {
       buffer.clear();
       if (text.isEmpty) return;
       widgets.add(RichText(
+        textScaler: MediaQuery.textScalerOf(context),
         text: TextSpan(children: _inline(text, base, scheme)),
         textAlign: TextAlign.start,
       ));
@@ -71,10 +72,11 @@ class MarkdownText extends StatelessWidget {
         widgets.add(const SizedBox(height: 4));
         continue;
       }
-      if (trimmed.startsWith('#')) {
+      final heading = RegExp(r'^(#{1,6})(?:[ \t]+|$)').firstMatch(trimmed);
+      if (heading != null) {
         flushParagraph();
-        final level = trimmed.split(' ').first.length;
-        final title = trimmed.replaceFirst(RegExp(r'^#+\s*'), '');
+        final level = heading.group(1)!.length;
+        final title = trimmed.substring(heading.end);
         widgets.add(Padding(
           padding: const EdgeInsets.only(top: 4, bottom: 2),
           child: Text(
@@ -109,6 +111,7 @@ class MarkdownText extends StatelessWidget {
               ),
               Expanded(
                 child: RichText(
+                  textScaler: MediaQuery.textScalerOf(context),
                   text: TextSpan(children: _inline(content, base, scheme)),
                 ),
               ),
@@ -121,21 +124,33 @@ class MarkdownText extends StatelessWidget {
         flushParagraph();
         final numLabel = trimmed.split(RegExp(r'[.)]')).first;
         final content = trimmed.replaceFirst(RegExp(r'^\d+[.)]\s+'), '');
-        widgets.add(Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 20,
-              child: Text(numLabel,
-                  style: base.copyWith(
-                      fontWeight: FontWeight.w600, color: scheme.primary)),
-            ),
-            Expanded(
-              child: RichText(
-                text: TextSpan(children: _inline(content, base, scheme)),
-              ),
-            ),
-          ],
+        widgets.add(LayoutBuilder(
+          builder: (context, constraints) {
+            final labelMaxWidth = constraints.maxWidth * 0.45;
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: labelMaxWidth.clamp(0.0, 20.0).toDouble(),
+                    maxWidth: labelMaxWidth,
+                  ),
+                  child: Text(
+                    numLabel,
+                    style: base.copyWith(
+                        fontWeight: FontWeight.w600, color: scheme.primary),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: RichText(
+                    textScaler: MediaQuery.textScalerOf(context),
+                    text: TextSpan(children: _inline(content, base, scheme)),
+                  ),
+                ),
+              ],
+            );
+          },
         ));
         continue;
       }
@@ -151,6 +166,7 @@ class MarkdownText extends StatelessWidget {
             borderRadius: BorderRadius.circular(6),
           ),
           child: RichText(
+            textScaler: MediaQuery.textScalerOf(context),
             text: TextSpan(
                 children: _inline(content, base.copyWith(height: 1.5), scheme)),
           ),

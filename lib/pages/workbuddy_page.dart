@@ -1,7 +1,4 @@
-import 'dart:convert';
-import 'dart:io';
-
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../phone_control.dart';
@@ -89,31 +86,16 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
     if (!mounted) return;
     final summary = StringBuffer()
       ..writeln(res.ok ? '✅ 测试成功' : '❌ 测试失败：${res.error}')
-      ..writeln('耗时：${(res.elapsedMs / 1000).toStringAsFixed(1)}s · 剪贴板全文：${res.viaCopy ? "是" : "否"}');
+      ..writeln(
+          '耗时：${(res.elapsedMs / 1000).toStringAsFixed(1)}s · 剪贴板全文：${res.viaCopy ? "是" : "否"}');
     if (res.reply.isNotEmpty) {
       summary.writeln('\n回复内容：\n${res.reply}');
     }
-    await WbConfig.setLastPocResult(summary.toString());
-    // 通过原生 getExternalFilesDir 写文件（100% 绕过作用域存储路径限制，adb 可直接 cat）
-    final jsonPayload = jsonEncode({
-      ...res.toJson(),
-      'logs': res.logs,
-      'prompt': prompt,
-      'summary': summary.toString(),
-      'ts': DateTime.now().toIso8601String(),
-    });
-    try {
-      final wr = await PhoneControl.call('writeAppFile', {
-        'name': 'wb_poc_result.json',
-        'content': jsonPayload,
-      });
-      debugPrint('WB writeAppFile: $wr');
-    } catch (_) {}
-    try {
-      final dir = Directory('/storage/emulated/0/Android/data/com.pocketagent.pocket_agent/files');
-      if (!dir.existsSync()) dir.createSync(recursive: true);
-      await File('${dir.path}/wb_poc_result_fallback.json').writeAsString(jsonPayload);
-    } catch (_) {}
+    await WbConfig.setLastPocResult(
+      ok: res.ok,
+      elapsedMs: res.elapsedMs,
+      viaCopy: res.viaCopy,
+    );
     setState(() {
       _testing = false;
       _lastResult = summary.toString();
@@ -123,7 +105,8 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
   void _addLog(String m) {
     if (!mounted) return;
     setState(() {
-      _logs.add('${DateTime.now().hour.toString().padLeft(2, '0')}:${DateTime.now().minute.toString().padLeft(2, '0')}:${DateTime.now().second.toString().padLeft(2, '0')}  $m');
+      _logs.add(
+          '${DateTime.now().hour.toString().padLeft(2, '0')}:${DateTime.now().minute.toString().padLeft(2, '0')}:${DateTime.now().second.toString().padLeft(2, '0')}  $m');
     });
   }
 
@@ -165,11 +148,13 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
               children: [
                 Card(
                   color: _a11yReady
-                      ? scheme.primaryContainer.withOpacity(0.35)
-                      : scheme.errorContainer.withOpacity(0.45),
+                      ? scheme.primaryContainer.withValues(alpha: 0.35)
+                      : scheme.errorContainer.withValues(alpha: 0.45),
                   child: ListTile(
                     leading: Icon(
-                      _a11yReady ? Icons.check_circle_outline : Icons.warning_amber_rounded,
+                      _a11yReady
+                          ? Icons.check_circle_outline
+                          : Icons.warning_amber_rounded,
                       color: _a11yReady ? scheme.primary : scheme.error,
                     ),
                     title: Text(_a11yReady ? '无障碍服务已就绪' : '无障碍服务未连接'),
@@ -191,7 +176,8 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('两种使用方式', style: Theme.of(context).textTheme.titleSmall),
+                        Text('两种使用方式',
+                            style: Theme.of(context).textTheme.titleSmall),
                         const SizedBox(height: 6),
                         const Text(
                           '1. ask_workbuddy 慢思考工具：保持 DeepSeek 主渠道不变，主模型需要深度思考、写长文或分析时会主动调用 WorkBuddy 作为外脑，拿到结果后继续完成你的任务（带工具操作与斗地主仍然走 DeepSeek）。\n\n'
@@ -217,7 +203,8 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                     children: [
                       SwitchListTile(
                         title: const Text('启用 ask_workbuddy 外脑工具'),
-                        subtitle: const Text('允许主模型在思考时调用 WorkBuddy（会消耗 WorkBuddy 积分）'),
+                        subtitle: const Text(
+                            '允许主模型在思考时调用 WorkBuddy（会消耗 WorkBuddy 积分）'),
                         value: _toolEnabled,
                         onChanged: (v) async {
                           await WbConfig.setToolEnabled(v);
@@ -226,7 +213,8 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                       ),
                       SwitchListTile(
                         title: const Text('失败后自动回退 DeepSeek'),
-                        subtitle: const Text('WorkBuddy 超时/失败时，自动切回 API 渠道继续完成'),
+                        subtitle:
+                            const Text('WorkBuddy 超时/失败时，自动切回 API 渠道继续完成'),
                         value: _fallbackDeepSeek,
                         onChanged: (v) async {
                           await WbConfig.setFallbackDeepSeek(v);
@@ -274,25 +262,29 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('一键真机 POC 测试', style: Theme.of(context).textTheme.titleSmall),
+                        Text('一键真机 POC 测试',
+                            style: Theme.of(context).textTheme.titleSmall),
                         const SizedBox(height: 4),
                         Text(
                           '点击后 PocketAgent 会自动切到 WorkBuddy 发一条测试消息、等待回复并读回全文，最后自动切回本页。',
-                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                          style: TextStyle(
+                              fontSize: 12, color: scheme.onSurfaceVariant),
                         ),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 8,
                           children: [
                             ActionChip(
-                              label: const Text('预设1：回复 OK（最快）', style: TextStyle(fontSize: 12)),
+                              label: const Text('预设1：回复 OK（最快）',
+                                  style: TextStyle(fontSize: 12)),
                               onPressed: _testing
                                   ? null
-                                  : () => setState(() =>
-                                      _promptCtl.text = 'Reply with exactly OK'),
+                                  : () => setState(() => _promptCtl.text =
+                                      'Reply with exactly OK'),
                             ),
                             ActionChip(
-                              label: const Text('预设2：中文短问答', style: TextStyle(fontSize: 12)),
+                              label: const Text('预设2：中文短问答',
+                                  style: TextStyle(fontSize: 12)),
                               onPressed: _testing
                                   ? null
                                   : () => setState(() => _promptCtl.text =
@@ -321,16 +313,21 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                                     ? const SizedBox(
                                         width: 16,
                                         height: 16,
-                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2),
                                       )
-                                    : const Icon(Icons.play_arrow_rounded, size: 20),
-                                label: Text(_testing ? '正在驱动 WorkBuddy…' : '开始测试（驱动 WorkBuddy）'),
+                                    : const Icon(Icons.play_arrow_rounded,
+                                        size: 20),
+                                label: Text(_testing
+                                    ? '正在驱动 WorkBuddy…'
+                                    : '开始测试（驱动 WorkBuddy）'),
                               ),
                             ),
                             if (_testing) ...[
                               const SizedBox(width: 8),
                               OutlinedButton(
-                                onPressed: () => setState(() => _testing = false),
+                                onPressed: () =>
+                                    setState(() => _testing = false),
                                 child: const Text('取消'),
                               ),
                             ],
@@ -347,13 +344,15 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                             constraints: const BoxConstraints(maxHeight: 160),
                             padding: const EdgeInsets.all(8),
                             decoration: BoxDecoration(
-                              color: scheme.surfaceContainerHighest.withOpacity(0.5),
+                              color: scheme.surfaceContainerHighest
+                                  .withValues(alpha: 0.5),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: SingleChildScrollView(
                               child: SelectableText(
                                 _logs.join('\n'),
-                                style: const TextStyle(fontSize: 11.5, height: 1.45),
+                                style: const TextStyle(
+                                    fontSize: 11.5, height: 1.45),
                               ),
                             ),
                           ),
@@ -367,7 +366,9 @@ class _WorkBuddyPageState extends State<WorkBuddyPage> {
                               border: Border.all(color: scheme.outlineVariant),
                               borderRadius: BorderRadius.circular(8),
                             ),
-                            child: SelectableText(_lastResult, style: const TextStyle(fontSize: 13, height: 1.45)),
+                            child: SelectableText(_lastResult,
+                                style: const TextStyle(
+                                    fontSize: 13, height: 1.45)),
                           ),
                         ],
                       ],
