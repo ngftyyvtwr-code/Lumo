@@ -28,6 +28,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private val channelName = "pocket_agent/accessibility"
+    private var continuityLan: ContinuityLanDiscovery? = null
     private val photoPermRequestCode = 47821
     private val notifPermRequestCode = 47822
     private val batchPermRequestCode = 47823
@@ -180,6 +181,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        continuityLan?.stopAll()
         cancelVoice?.invoke()
         if (pendingSettingsResult != null) leftForSettings = true
         super.onPause()
@@ -331,6 +333,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        continuityLan?.stopAll()
         cancelVoice?.invoke()
         try {
             Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
@@ -395,6 +398,10 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        continuityLan = ContinuityLanDiscovery(applicationContext).also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pocket_agent/continuity_lan")
+                .setMethodCallHandler(it)
+        }
         handleWatchMouseIntent(intent)
         val mc = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         TaskRuntime.methodChannel = mc
@@ -414,6 +421,17 @@ class MainActivity : FlutterActivity() {
                     when (call.method) {
                         "status" -> {
                             result.success(PocketAccessibilityService.stateSnapshot(this))
+                        }
+                        "qaKeepScreenOn" -> {
+                            if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0 ||
+                                !packageName.endsWith(".debug")) {
+                                result.success(false)
+                            } else {
+                                val enabled = call.argument<Boolean>("enabled") == true
+                                if (enabled) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                result.success(true)
+                            }
                         }
                         "disableOwnAccessibility" -> {
                             // The OS can only revoke this process's own service.

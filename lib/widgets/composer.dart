@@ -185,7 +185,18 @@ class Composer extends StatelessWidget {
                       color: scheme.onSurfaceVariant, size: 22),
                   tooltip: '添加图片',
                 ),
-                if (onOptimizePrompt != null)
+                if (onOptimizePrompt != null &&
+                    MediaQuery.sizeOf(context).width < 440)
+                  IconButton(
+                    tooltip: optimizingPrompt ? '优化中' : '优化提示词',
+                    onPressed: optimizingPrompt ? null : onOptimizePrompt,
+                    icon: optimizingPrompt
+                        ? const SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.auto_awesome_outlined, size: 19),
+                  )
+                else if (onOptimizePrompt != null)
                   TextButton.icon(
                     onPressed: optimizingPrompt ? null : onOptimizePrompt,
                     icon: optimizingPrompt

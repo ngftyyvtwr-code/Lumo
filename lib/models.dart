@@ -60,12 +60,18 @@ class ToolCallInfo {
 class ChatMessage {
   String id;
   String role; // user | assistant | tool
+  // Some legacy device receipts also have role=user. A pasted quotation of
+  // one must remain a new prompt even if it begins with the same marker.
+  final bool userAuthored;
   String content;
 
   /// 模型的思考过程（接口返回的 reasoning_content）。
   /// 展示用；发起工具调用的那轮还要把它回传给接口（思考模式下缺了会 400）。
   String reasoning;
   List<String> images;
+  // Display-only PNG previews from an approved handoff. These are never
+  // interpreted as local file paths or appended to model and OCR requests.
+  final List<String> handoffPreviews;
   ToolCallInfo? toolCall;
   String? toolCallId;
   String? toolStatus; // pending | allowed | denied
@@ -76,9 +82,11 @@ class ChatMessage {
   ChatMessage({
     required this.id,
     required this.role,
+    this.userAuthored = false,
     this.content = '',
     this.reasoning = '',
     List<String>? images,
+    this.handoffPreviews = const [],
     this.toolCall,
     this.toolCallId,
     this.toolStatus,
@@ -91,9 +99,11 @@ class ChatMessage {
   Map<String, dynamic> toJson() => {
         'id': id,
         'role': role,
+        if (userAuthored) 'userAuthored': true,
         'content': content,
         'reasoning': reasoning,
         'images': images,
+        if (handoffPreviews.isNotEmpty) 'handoffPreviews': handoffPreviews,
         'toolCall': toolCall?.toJson(),
         'toolCallId': toolCallId,
         'toolStatus': toolStatus,
@@ -104,9 +114,11 @@ class ChatMessage {
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
         id: _stringValue(j['id']),
         role: _stringValue(j['role'], 'assistant'),
+        userAuthored: j['userAuthored'] == true,
         content: _stringValue(j['content']),
         reasoning: _stringValue(j['reasoning']),
         images: _stringListValue(j['images']),
+        handoffPreviews: _stringListValue(j['handoffPreviews']),
         toolCall: _toolCallValue(j['toolCall']),
         toolCallId: _nullableStringValue(j['toolCallId']),
         toolStatus: _nullableStringValue(j['toolStatus']),

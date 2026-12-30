@@ -11,6 +11,7 @@ import 'package:pocket_agent/pages/chat_page.dart';
 import 'package:pocket_agent/pages/p2_capabilities_page.dart';
 import 'package:pocket_agent/permission_policy.dart';
 import 'package:pocket_agent/phone_control.dart';
+import 'package:flutter/services.dart';
 import 'package:pocket_agent/skill_release.dart';
 import 'package:pocket_agent/skills.dart';
 import 'package:pocket_agent/skydive/dsl.dart';
@@ -22,6 +23,7 @@ import 'k80_link.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (!kDebugMode) return;
+  await PhoneControlChannel.keepOn(true);
   SharedPreferences.setPrefix('lumo_qa_1229_k80.');
   final prefs = await SharedPreferences.getInstance();
   final store = AppStore();
@@ -34,6 +36,15 @@ Future<void> main() async {
       theme: ThemeData(
           colorSchemeSeed: const Color(0xff5936b4), useMaterial3: true),
       home: Checks(store, prefs)));
+}
+
+class PhoneControlChannel {
+  static const channel = MethodChannel('pocket_agent/accessibility');
+  static Future<void> keepOn(bool value) async {
+    try {
+      await channel.invokeMethod<bool>('qaKeepScreenOn', {'enabled': value});
+    } catch (_) {}
+  }
 }
 
 class Checks extends StatefulWidget {
@@ -117,6 +128,7 @@ class _ChecksState extends State<Checks> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     PhoneControl.removeControlListener(control);
+    unawaited(PhoneControlChannel.keepOn(false));
     if (ownFocus) unawaited(stopFocus());
     if (ownTask) unawaited(stopTask());
     super.dispose();
@@ -527,7 +539,7 @@ class _ChecksState extends State<Checks> with WidgetsBindingObserver {
               }),
               button('系统岛验证', () async {
                 final r = await PhoneControl.previewHyperIsland();
-                log('011 native_sent=${r['ok'] == true} canTest=${r['canTest'] == true}');
+                log('011 native_sent=${r['sentOk'] == true} osActive=${r['active'] == true} canTest=${r['canTest'] == true}');
               }),
               button('清理合成数据', () async {
                 if (ownFocus) await stopFocus();

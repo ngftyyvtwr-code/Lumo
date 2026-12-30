@@ -218,6 +218,23 @@ class ContinuityHandoffOffer {
 
   String encode() => jsonEncode(toJson());
 
+  bool authenticates(List<int> key) =>
+      key.length >= 32 &&
+      _constantTimeEquals(utf8.encode(_sign(this, key)), utf8.encode(mac));
+
+  ContinuityOfferDecision? invalidTime(DateTime now) {
+    final nowMs = now.millisecondsSinceEpoch;
+    if (issuedAtMs > nowMs + _clockSkew.inMilliseconds) {
+      return ContinuityOfferDecision.notYetValid;
+    }
+    if (expiresAtMs <= nowMs) return ContinuityOfferDecision.expired;
+    if (expiresAtMs <= issuedAtMs ||
+        expiresAtMs - issuedAtMs > _maxHandoffLifetime.inMilliseconds) {
+      return ContinuityOfferDecision.lifetimeTooLong;
+    }
+    return null;
+  }
+
   List<Object> get _signedFields => [
         _continuityProtocolName,
         version,
@@ -251,16 +268,8 @@ class ContinuityHandoffVerifier {
     if (offer.targetDeviceId != localDeviceId) {
       return ContinuityOfferDecision.wrongRecipient;
     }
-    final nowMs = clock().millisecondsSinceEpoch;
-    if (offer.issuedAtMs > nowMs + _clockSkew.inMilliseconds) {
-      return ContinuityOfferDecision.notYetValid;
-    }
-    if (offer.expiresAtMs <= nowMs) return ContinuityOfferDecision.expired;
-    if (offer.expiresAtMs <= offer.issuedAtMs ||
-        offer.expiresAtMs - offer.issuedAtMs >
-            _maxHandoffLifetime.inMilliseconds) {
-      return ContinuityOfferDecision.lifetimeTooLong;
-    }
+    final invalid = offer.invalidTime(clock());
+    if (invalid != null) return invalid;
 
     final leaseStore = keyStore;
     if (leaseStore is ContinuityPeerKeyLeaseStore) {
@@ -283,11 +292,11 @@ class ContinuityHandoffVerifier {
     bool userConfirmed,
   ) async {
     if (key.length < 32) return ContinuityOfferDecision.untrustedPeer;
-    final expectedMac = _sign(offer, key);
-    if (!_constantTimeEquals(
-        utf8.encode(expectedMac), utf8.encode(offer.mac))) {
+    if (!offer.authenticates(key)) {
       return ContinuityOfferDecision.invalidSignature;
     }
+    final invalid = offer.invalidTime(clock());
+    if (invalid != null) return invalid;
     if (!userConfirmed) return ContinuityOfferDecision.confirmationRequired;
     final consumed = await replayGuard.consumeIfNew(
       offer.transferId,

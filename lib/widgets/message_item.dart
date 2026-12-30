@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -8,8 +9,13 @@ import 'markdown_text.dart';
 
 class MessageItem extends StatelessWidget {
   final ChatMessage message;
+  final bool inHistory;
   final VoidCallback? onLongPress;
-  const MessageItem({super.key, required this.message, this.onLongPress});
+  const MessageItem(
+      {super.key,
+      required this.message,
+      this.onLongPress,
+      this.inHistory = false});
 
   @override
   Widget build(BuildContext context) {
@@ -25,7 +31,7 @@ class MessageItem extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (message.images.isNotEmpty)
+          if (message.images.isNotEmpty || message.handoffPreviews.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Wrap(
@@ -33,6 +39,7 @@ class MessageItem extends StatelessWidget {
                 runSpacing: 8,
                 alignment: WrapAlignment.end,
                 children: [
+                  for (final data in message.handoffPreviews) _preview(data),
                   for (final p in message.images)
                     ClipRRect(
                       borderRadius: BorderRadius.circular(14),
@@ -68,9 +75,8 @@ class MessageItem extends StatelessWidget {
                   ),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black
-                          .withValues(alpha: scheme.brightness ==
-                                  Brightness.dark
+                      color: Colors.black.withValues(
+                          alpha: scheme.brightness == Brightness.dark
                               ? 0.45
                               : 0.18),
                       blurRadius: 14,
@@ -93,6 +99,23 @@ class MessageItem extends StatelessWidget {
     );
   }
 
+  Widget _preview(String data) {
+    const unavailable = Icon(Icons.broken_image_outlined);
+    try {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Image.memory(base64Decode(data),
+            width: 112,
+            height: 112,
+            fit: BoxFit.contain,
+            semanticLabel: '接续图片预览',
+            errorBuilder: (_, __, ___) => unavailable),
+      );
+    } on FormatException {
+      return unavailable;
+    }
+  }
+
   Widget _assistant(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
@@ -100,30 +123,31 @@ class MessageItem extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 20,
-                height: 20,
-                decoration: BoxDecoration(
-                  color: scheme.primary,
-                  borderRadius: BorderRadius.circular(7),
+          if (!inHistory)
+            Row(
+              children: [
+                Container(
+                  width: 20,
+                  height: 20,
+                  decoration: BoxDecoration(
+                    color: scheme.primary,
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Icon(Icons.auto_awesome,
+                      size: 12, color: scheme.onPrimary),
                 ),
-                child: Icon(Icons.auto_awesome,
-                    size: 12, color: scheme.onPrimary),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                message.streaming ? '正在生成…' : '助手',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w500,
+                const SizedBox(width: 8),
+                Text(
+                  message.streaming ? '正在生成…' : '助手',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
+              ],
+            ),
+          if (!inHistory) const SizedBox(height: 8),
           if (message.reasoning.trim().isNotEmpty) ...[
             _ReasoningBlock(message: message),
             const SizedBox(height: 8),
@@ -166,7 +190,8 @@ class MessageItem extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(Icons.build_circle_outlined, size: 16, color: scheme.primary),
+              Icon(Icons.build_circle_outlined,
+                  size: 16, color: scheme.primary),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -179,8 +204,7 @@ class MessageItem extends StatelessWidget {
                 ),
               ),
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
                   color: color.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(20),
@@ -200,24 +224,27 @@ class MessageItem extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: scheme.surface.withValues(alpha: 0.7),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Text(
-              shortText(call.prettyArgs, 600),
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 11.5,
-                height: 1.5,
-                color: scheme.onSurface.withValues(alpha: 0.75),
+          if (call.prettyArgs.trim().isNotEmpty &&
+              call.prettyArgs.trim() != '{}') ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.surface.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                shortText(call.prettyArgs, 600),
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  height: 1.5,
+                  color: scheme.onSurface.withValues(alpha: 0.75),
+                ),
               ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -274,9 +301,7 @@ class _ReasoningBlockState extends State<_ReasoningBlock> {
     final scheme = Theme.of(context).colorScheme;
     final m = widget.message;
     final thinking = m.streaming && m.content.trim().isEmpty;
-    final label = thinking
-        ? '正在思考…'
-        : '思考过程 · ${m.reasoning.trim().length} 字';
+    final label = thinking ? '正在思考…' : '思考过程 · ${m.reasoning.trim().length} 字';
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(

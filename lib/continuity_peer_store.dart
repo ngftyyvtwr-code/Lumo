@@ -1,9 +1,9 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'continuity_protocol.dart';
+import 'continuity_serial_queue.dart';
 import 'phone_control.dart';
 
 /// Encrypts a pairing key before it reaches preferences. The production
@@ -40,7 +40,8 @@ class EncryptedContinuityPeerKeyStore implements ContinuityPeerKeyLeaseStore {
 
   final ContinuitySecretCipher cipher;
   final Future<SharedPreferences> Function() loadPreferences;
-  Future<void> _mutationTail = Future<void>.value();
+  // Pairing, export and import pages use separate adapters to the same store.
+  static final _queue = ContinuitySerialQueue();
 
   EncryptedContinuityPeerKeyStore({
     required this.cipher,
@@ -72,7 +73,7 @@ class EncryptedContinuityPeerKeyStore implements ContinuityPeerKeyLeaseStore {
   @override
   Future<List<int>?> keyForPeer(String peerDeviceId) async {
     if (!_validPeerId(peerDeviceId)) return null;
-    await _mutationTail;
+    await _queue.idle;
     try {
       final preferences = await loadPreferences();
       return await _readPeerKey(preferences, peerDeviceId);
@@ -110,7 +111,7 @@ class EncryptedContinuityPeerKeyStore implements ContinuityPeerKeyLeaseStore {
   }
 
   Future<List<String>> trustedPeerIds() async {
-    await _mutationTail;
+    await _queue.idle;
     try {
       final preferences = await loadPreferences();
       return preferences
@@ -137,17 +138,8 @@ class EncryptedContinuityPeerKeyStore implements ContinuityPeerKeyLeaseStore {
     return key.length >= 32 ? List<int>.unmodifiable(key) : null;
   }
 
-  Future<T> _serialize<T>(Future<T> Function() operation) {
-    final result = Completer<T>();
-    _mutationTail = _mutationTail.then((_) async {
-      try {
-        result.complete(await operation());
-      } catch (error, stack) {
-        result.completeError(error, stack);
-      }
-    });
-    return result.future;
-  }
+  Future<T> _serialize<T>(Future<T> Function() operation) =>
+      _queue.run(operation);
 }
 
 bool _validPeerId(String value) =>

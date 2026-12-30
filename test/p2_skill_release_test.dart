@@ -147,4 +147,38 @@ void main() {
         throwsStateError);
     expect(store.findSkill('new'), isNull);
   });
+
+  test('026 concurrent signers persist one coherent KeyStore envelope',
+      () async {
+    final writes = <String, String>{};
+    var encryptions = 0;
+    final a = P2EvolutionSigner(
+        prefs: prefs,
+        encryptSecret: (plain) async {
+          encryptions++;
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          final value = 'enc1:one';
+          writes[value] = plain;
+          return value;
+        },
+        decryptSecret: (value) async => writes[value]);
+    final b = P2EvolutionSigner(
+        prefs: prefs,
+        encryptSecret: (plain) async {
+          encryptions++;
+          final value = 'enc1:two';
+          writes[value] = plain;
+          return value;
+        },
+        decryptSecret: (value) async => writes[value]);
+    final results = await Future.wait([a.sign('first'), b.sign('second')]);
+    expect(encryptions, 1);
+    expect(await a.verify('first', results.first), isTrue);
+    expect(await b.verify('second', results.last), isTrue);
+    final c = P2EvolutionSigner(
+        prefs: prefs,
+        encryptSecret: (_) async => fail('unexpected'),
+        decryptSecret: (value) async => writes[value]);
+    expect(await c.verify('first', results.first), isTrue);
+  });
 }

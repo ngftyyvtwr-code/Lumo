@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../api.dart';
+import '../assistant_turns.dart';
 import '../astrobox_bridge.dart';
 import '../models.dart';
 import '../model_nexus.dart';
@@ -59,6 +60,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final TextEditingController _input = TextEditingController();
   final FocusNode _focus = FocusNode();
   final ScrollController _scroll = ScrollController();
+  final Set<ChatMessage> _expandedHistory = {};
   final List<String> _images = <String>[];
 
   bool _busy = false;
@@ -542,6 +544,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       session.messages.add(ChatMessage(
         id: newId(),
         role: 'user',
+        userAuthored: true,
         content: content,
         images: images,
       ));
@@ -556,6 +559,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final msg = ChatMessage(
       id: newId(),
       role: 'user',
+      userAuthored: true,
       content: text,
       images: images,
     );
@@ -2879,6 +2883,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Widget _modelChip() {
     final scheme = Theme.of(context).colorScheme;
     final channel = store.currentChannel;
+    if (MediaQuery.sizeOf(context).width < 440) {
+      return IconButton(
+        tooltip: channel == null ? '选择模型' : '选择模型 · ${channel.model}',
+        onPressed: _openModelSheet,
+        icon: const Icon(Icons.hub_outlined, size: 20),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(right: 2),
       child: InkWell(
@@ -3117,15 +3128,31 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Widget _messageList() {
+    final rows = chatDisplayRows(session.messages, _expandedHistory);
     return ListView.builder(
       controller: _scroll,
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-      itemCount: session.messages.length,
+      itemCount: rows.length,
       itemBuilder: (context, i) {
-        final m = session.messages[i];
+        final row = rows[i];
+        final m = row.first;
+        if (row.isHistory) {
+          return _AssistantHistoryButton(
+            key: ObjectKey(row.first),
+            row: row,
+            onPressed: () => setState(() {
+              if (row.expanded) {
+                _expandedHistory.remove(m);
+              } else {
+                _expandedHistory.add(m);
+              }
+            }),
+          );
+        }
         // Skydive 回执只作为紧凑折叠卡展示（session.messages 原文不动，模型上下文不受影响）
-        if (m.role == 'user' && m.content.startsWith('〔Skydive 回执〕')) {
+        if (isAssistantReceipt(m) && m.content.startsWith('〔Skydive 回执〕')) {
           return Padding(
+            key: ValueKey<ChatMessage>(m),
             padding: const EdgeInsets.only(bottom: 8),
             child: _SkydiveReceiptCard(
               content: m.content,
@@ -3150,6 +3177,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               )
             : m;
         return GestureDetector(
+          key: ValueKey<ChatMessage>(m),
           onTap: () {
             if (displayMsg.content.trim().isEmpty) return;
             if (m.role == 'user') {
@@ -3171,6 +3199,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           },
           child: MessageItem(
             message: displayMsg,
+            inHistory: row.detail,
             onLongPress: () {
               Clipboard.setData(ClipboardData(text: displayMsg.content));
               _snack('已复制');
@@ -3178,6 +3207,68 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           ),
         );
       },
+    );
+  }
+}
+
+class _AssistantHistoryButton extends StatelessWidget {
+  final ChatDisplayRow row;
+  final VoidCallback onPressed;
+
+  const _AssistantHistoryButton({
+    super.key,
+    required this.row,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final label =
+        row.actions == 0 ? '过程记录 · ${row.count} 条' : '操作过程 · ${row.actions} 次';
+    return Padding(
+      padding: const EdgeInsets.only(right: 24, top: 4, bottom: 6),
+      child: Semantics(
+        button: true,
+        expanded: row.expanded,
+        child: Material(
+          color: colors.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            side:
+                BorderSide(color: colors.outlineVariant.withValues(alpha: .55)),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onPressed,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(Icons.format_list_bulleted_rounded,
+                        size: 18, color: colors.primary),
+                    const SizedBox(width: 10),
+                    Expanded(
+                        child: Text(label,
+                            style: Theme.of(context).textTheme.labelLarge)),
+                    const SizedBox(width: 6),
+                    Text(row.expanded ? '收起' : '查看',
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelMedium
+                            ?.copyWith(color: colors.onSurfaceVariant)),
+                    Icon(row.expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 18, color: colors.onSurfaceVariant),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

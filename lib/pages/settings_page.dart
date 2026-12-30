@@ -17,6 +17,7 @@ import '../widgets/shizuku_card.dart';
 import 'workbuddy_page.dart';
 import 'skydive_console.dart';
 import 'permission_page.dart';
+import 'continuity_pairing_page.dart';
 
 String _channelRouteMeta(ModelChannel channel, AppStore store) {
   final latency = store.lastModelLatencyMs(channel.id);
@@ -84,6 +85,20 @@ class SettingsPage extends StatelessWidget {
                             .setFontScale(double.parse(v.toStringAsFixed(2))),
                       ),
                     ],
+                  ),
+                ),
+              ),
+              _sectionTitle(context, '跨设备接续'),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.devices_other),
+                  title: const Text('配对可信设备'),
+                  subtitle: const Text('扫码、核对短码并管理已配对设备'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => ContinuityPairingPage(store: store),
+                    ),
                   ),
                 ),
               ),

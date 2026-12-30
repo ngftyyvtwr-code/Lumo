@@ -1,9 +1,9 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'continuity_protocol.dart';
+import 'continuity_serial_queue.dart';
 
 /// Durable, fail-closed replay guard for accepted continuity offers. Entries
 /// stay until their signed expiry so a valid transfer ID cannot be reused
@@ -12,7 +12,7 @@ class PersistentContinuityReplayGuard implements ContinuityReplayGuard {
   static const _preferenceKey = 'lumo.continuity.replay.v1';
   static const _maxLiveEntries = 1024;
   static final RegExp _transferIdPattern = RegExp(r'^[A-Za-z0-9._:-]{16,128}$');
-  static Future<void> _mutationTail = Future<void>.value();
+  static final _queue = ContinuitySerialQueue();
 
   final Future<SharedPreferences> Function() loadPreferences;
   final DateTime Function() clock;
@@ -85,15 +85,6 @@ class PersistentContinuityReplayGuard implements ContinuityReplayGuard {
     }
   }
 
-  Future<T> _serialize<T>(Future<T> Function() operation) {
-    final result = Completer<T>();
-    _mutationTail = _mutationTail.then((_) async {
-      try {
-        result.complete(await operation());
-      } catch (error, stack) {
-        result.completeError(error, stack);
-      }
-    });
-    return result.future;
-  }
+  Future<T> _serialize<T>(Future<T> Function() operation) =>
+      _queue.run(operation);
 }

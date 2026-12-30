@@ -1,7 +1,18 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/services.dart';
 
+import '../assistant_turns.dart';
+import '../continuity_checkpoint_bundle.dart';
+import '../continuity_device_identity.dart';
+import '../continuity_lan.dart';
+import '../continuity_peer_store.dart';
 import '../models.dart';
+import '../p2_capsule.dart';
 import '../store.dart';
+import 'continuity_transfer_dialog.dart';
+
+enum _HandoffMode { wifi, clipboard }
 
 /// Version history for one local chat task. Replay is read-only; restore opens
 /// an independent branch and does not repeat external tool actions.
@@ -106,6 +117,191 @@ class _CheckpointsPageState extends State<CheckpointsPage> {
     if (ok == true) widget.store.removeCheckpoint(checkpoint.id);
   }
 
+  Future<void> _exportToPairedDevice(TaskCheckpoint checkpoint) async {
+    final peerStore = EncryptedContinuityPeerKeyStore(
+      cipher: const AndroidKeyStoreContinuitySecretCipher(),
+    );
+    final peers = (await peerStore.trustedPeerIds())
+        .where((id) => id.length == 36 && id.startsWith('dev_'))
+        .toList();
+    if (!mounted) return;
+    if (peers.isEmpty) {
+      _showMessage('请先在设置 → 跨设备接续中配对可信设备。');
+      return;
+    }
+    final peerId = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('选择接收设备'),
+        content: SizedBox(
+          width: 360,
+          height: 280,
+          child: ListView.builder(
+            itemCount: peers.length,
+            itemBuilder: (context, index) {
+              final peer = peers[index];
+              return ListTile(
+                leading: const Icon(Icons.phone_android),
+                title: Text('Lumo 设备 ${peer.substring(peer.length - 6)}'),
+                onTap: () => Navigator.of(context).pop(peer),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (peerId == null || !mounted) return;
+
+    var includePreviews = false;
+    final hasImages = widget.session.messages.take(checkpoint.messageCount).any(
+        (m) =>
+            m.role == 'user' &&
+            !isAssistantReceipt(m) &&
+            (m.images.isNotEmpty || m.handoffPreviews.isNotEmpty));
+    final mode = await showDialog<_HandoffMode>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('交给设备 ${peerId.substring(30)}'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+                '“${checkpoint.label}”共 ${checkpoint.messageCount} 条消息，包含对话文字和历史操作结果。加密后 10 分钟内可接续一次。'),
+            if (hasImages)
+              StatefulBuilder(
+                  builder: (_, update) => CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('附带图片预览'),
+                        subtitle: const Text('仅含你附加的图片，不含操作截图'),
+                        value: includePreviews,
+                        onChanged: (v) =>
+                            update(() => includePreviews = v == true),
+                      )),
+            const SizedBox(height: 12),
+            const Text('使用同一 Wi-Fi 时，请先在对方的可信设备列表点“接收检查点”。'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(_HandoffMode.clipboard),
+            child: const Text('加密并复制'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(context).pop(_HandoffMode.wifi),
+            icon: const Icon(Icons.wifi, size: 18),
+            label: const Text('通过 Wi-Fi 发送'),
+          ),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
+    if (!widget.store.checkpointAvailable(checkpoint)) {
+      _showMessage('检查点快照已变化，请先重新保存检查点。');
+      return;
+    }
+
+    try {
+      final key = await peerStore.keyForPeer(peerId);
+      if (key == null) throw StateError('peer key unavailable');
+      final sourceId = await ContinuityDeviceIdentityStore().currentDeviceId();
+      final messages = widget.session.messages
+          .take(checkpoint.messageCount)
+          .map((m) => ChatMessage.fromJson(m.toJson()))
+          .toList(growable: false);
+      final issuedAt = DateTime.now();
+      final capsule = await ContinuityCheckpointBundleCodec.seal(
+        now: issuedAt,
+        sourceDeviceId: sourceId,
+        targetDeviceId: peerId,
+        checkpoint: checkpoint,
+        messages: messages,
+        pairwiseKey: key,
+        includePreviews: includePreviews,
+        cipher: AndroidPassphraseCapsuleCipher(),
+      );
+      Future<bool> canSend() async {
+        if (!mounted) return false;
+        final currentKey = await peerStore.keyForPeer(peerId);
+        if (!mounted ||
+            ModalRoute.of(context)?.isCurrent != true ||
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+          return false;
+        if (!listEquals(key, currentKey)) {
+          _showMessage('配对关系已变更，请重新选择设备。');
+          return false;
+        }
+        if (!widget.store.checkpointAvailable(checkpoint)) {
+          _showMessage('检查点内容发生变化，请重新导出。');
+          return false;
+        }
+        if (!DateTime.now()
+            .isBefore(issuedAt.add(const Duration(minutes: 10)))) {
+          _showMessage('这份检查点已过期，请重新导出。');
+          return false;
+        }
+        return true;
+      }
+
+      if (!await canSend() || !mounted) return;
+      if (mode == _HandoffMode.wifi) {
+        var manual = false;
+        final lan =
+            ContinuityLan(localId: sourceId, peerId: peerId, peers: peerStore);
+        final sent = await runNearbyTransfer<bool>(context,
+            lan: lan,
+            receiving: false,
+            onManual: () => manual = true,
+            start: () async {
+              await lan.send(capsule);
+              return true;
+            });
+        if (!mounted) return;
+        if (sent == true) {
+          _showMessage('对方已收到预览，请在对方手机确认创建会话。');
+          return;
+        }
+        // Retain the same single-use offer if the preview receipt was lost.
+        if (!manual || !await canSend() || !mounted) return;
+      }
+      try {
+        await Clipboard.setData(ClipboardData(text: capsule));
+      } catch (_) {
+        if (mounted) _showMessage('未能复制密文，请检查剪贴板权限。');
+        return;
+      }
+      if (!mounted) return;
+      final until = issuedAt.add(const Duration(minutes: 10));
+      _showMessage('已复制密文。请在 ${_time(until.millisecondsSinceEpoch)} 前导入所选设备。');
+    } on FormatException {
+      _showMessage('消息或图片超出限制，请减少内容或取消图片预览。');
+    } on ArgumentError {
+      _showMessage('检查点无法导出，请减少内容或取消图片预览后重试。');
+    } catch (_) {
+      _showMessage(
+          includePreviews ? '生成预览失败，请尝试只发送文字。' : '加密失败，请确认设备已配对且本机安全存储可用。');
+    }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
         animation: widget.store,
@@ -175,6 +371,8 @@ class _CheckpointsPageState extends State<CheckpointsPage> {
                                       _replay(checkpoint);
                                     } else if (action == 'restore') {
                                       _restore(checkpoint);
+                                    } else if (action == 'handoff') {
+                                      _exportToPairedDevice(checkpoint);
                                     } else if (action == 'delete') {
                                       _delete(checkpoint);
                                     }
@@ -185,6 +383,9 @@ class _CheckpointsPageState extends State<CheckpointsPage> {
                                     PopupMenuItem(
                                         value: 'restore',
                                         child: Text('恢复为新分支')),
+                                    PopupMenuItem(
+                                        value: 'handoff',
+                                        child: Text('加密导出到配对设备')),
                                     PopupMenuDivider(),
                                     PopupMenuItem(
                                         value: 'delete', child: Text('删除检查点')),

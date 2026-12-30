@@ -511,6 +511,35 @@ class AppStore extends ChangeNotifier {
     return s;
   }
 
+  /// Commit the entire approved copy at once. A remote session cannot choose
+  /// local permissions, model, or a preset that enables actions.
+  Future<ChatSession> addHandoffCopy(
+      String title, List<ChatMessage> messages) async {
+    final oldId = currentSessionId;
+    final restored = ChatSession(
+      id: newId(),
+      title: title.trim().isEmpty ? '跨设备接续' : '$title · 接续',
+      messages: messages.map((m) => ChatMessage.fromJson(m.toJson())).toList(),
+      permissionMode: 'readonly',
+      preset: 'chat',
+    );
+    sessions.add(restored);
+    currentSessionId = restored.id;
+    try {
+      await save(requireWrite: true);
+    } catch (_) {
+      sessions.remove(restored);
+      if (currentSessionId == restored.id) currentSessionId = oldId;
+      try {
+        await save(requireWrite: true);
+      } catch (_) {}
+      notifyListeners();
+      rethrow;
+    }
+    notifyListeners();
+    return restored;
+  }
+
   void touch(ChatSession s) {
     s.updatedAt = DateTime.now();
     // 用首条用户消息自动命名

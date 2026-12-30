@@ -498,18 +498,14 @@ class P2EvolutionSigner {
     required this.decryptSecret,
   });
 
-  Future<List<int>> _key() async {
-    final existing = await _existingKey();
-    if (existing != null) return existing;
+  Future<List<int>> _key() {
     final pending = _creating[prefs];
     if (pending != null) return pending;
-    final creating = _createKey();
+    final Future<List<int>> creating = _createKey();
     _creating[prefs] = creating;
-    try {
-      return await creating;
-    } finally {
-      _creating[prefs] = null;
-    }
+    return creating.whenComplete(() {
+      if (identical(_creating[prefs], creating)) _creating[prefs] = null;
+    });
   }
 
   Future<List<int>> _createKey() async {

@@ -237,7 +237,10 @@ def run():
             peer=match.group(1).decode()
         local_model()
         cert,ctx=tls(addr)
-        server=Endpoint((addr,0),Handler)
+        port_override = int(os.environ.get('LUMO_QA_PORT','0')) if args.mode=='lan' else 0
+        if port_override and not 1024 <= port_override <= 65535:
+            raise ValueError('bad test port')
+        server=Endpoint((addr,port_override),Handler)
         server.tls_ctx=ctx
         server.peer=peer
         server.rounds=0
